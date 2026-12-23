@@ -6,5 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[dependencies]
+rand_core.workspace = true
+rand_xoshiro.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "core"
+harness = false
+
 [lints]
 workspace = true
