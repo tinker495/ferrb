@@ -2,6 +2,7 @@
 
 mod memory;
 
+pub(crate) use memory::GrowableRows;
 pub use memory::MemoryColumn;
 
 pub trait ColumnStore: Send + Sync {

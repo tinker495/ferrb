@@ -9,16 +9,10 @@ rust-version = "1.93"
 repository = "https://github.com/tinker495/ferrb"
 
 [workspace.dependencies]
-ferrb-core = { path = "crates/ferrb-core" }
-bytemuck = "1.25"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-half = { version = "2.7", features = ["bytemuck"] }
-numpy = { version = "0.30", features = ["half"] }
-parking_lot = "0.13"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
 rand_core = "0.10"
 rand_xoshiro = "0.8"
-rayon = "1.12"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

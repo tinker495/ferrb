@@ -71,6 +71,33 @@ impl ColumnStore for MemoryColumn {
     }
 }
 
+const ROWS_PER_CHUNK: usize = 64;
+
+/// Rows added on demand. Growing never moves the existing ones.
+#[derive(Debug)]
+pub(crate) struct GrowableRows {
+    chunks: Vec<MemoryColumn>,
+    row_bytes: usize,
+}
+
+impl GrowableRows {
+    pub(crate) fn new(row_bytes: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            row_bytes,
+        }
+    }
+
+    /// The row to write, allocated together with every row before it.
+    pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
+        while self.chunks.len() <= row / ROWS_PER_CHUNK {
+            self.chunks
+                .push(MemoryColumn::new(ROWS_PER_CHUNK, self.row_bytes));
+        }
+        self.chunks[row / ROWS_PER_CHUNK].row_mut(row % ROWS_PER_CHUNK)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

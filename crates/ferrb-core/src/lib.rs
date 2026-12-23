@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod frames;
+pub mod ring;
 pub mod rng;
 pub mod schema;
 pub mod storage;
