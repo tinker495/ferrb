@@ -23,10 +23,10 @@
 | 스텁과 실제 모듈 비교 | `uv run python -m mypy.stubtest ferrb` |
 | wheel 빌드 | `uv run maturin build --release` |
 
-다른 가상환경에 editable로 설치할 때는 바인딩 크레이트의 매니페스트를 지정한다. 루트 `Cargo.toml`은 패키지가 없는 워크스페이스라 `-m Cargo.toml`은 실패한다.
+다른 가상환경에 editable로 설치할 때는 `uv pip`를 쓴다. `uv run maturin develop`은 `VIRTUAL_ENV`를 무시하고 이 저장소의 환경에 설치하며, `maturin develop`을 직접 실행하면 개발 도구(`dev` 그룹)까지 대상 환경에 들어간다.
 
 ```bash
-VIRTUAL_ENV=/path/to/.venv uv run maturin develop --release -m crates/ferrb-py/Cargo.toml
+uv pip install --python /path/to/.venv -e .
 ```
 
 ## 코드 규칙
