@@ -2,12 +2,13 @@
 //! Every operation takes `&self`, so any number of threads may add and sample at once.
 
 use std::fmt;
+use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use rayon::prelude::*;
 
-use crate::ring::{FrameStackError, RingConfig, StepBatch, TARGET_WORKER_TIP};
+use crate::ring::{FrameStackError, RingConfig, SlotMeta, StepBatch, TARGET_WORKER_TIP};
 use crate::rng::StreamRng;
 use crate::router::{PrioritizedRouter, ShardRouter, UniformRouter};
 use crate::schema::{ColumnSpec, StorageMode, WindowSpec};
@@ -62,11 +63,22 @@ pub struct ReplayConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfigError(String);
+pub enum ConfigError {
+    Invalid(String),
+    /// The system does not grant the memory for `capacity` slots.
+    OutOfMemory {
+        capacity: usize,
+    },
+}
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::OutOfMemory { capacity } => {
+                write!(f, "not enough memory for a capacity of {capacity}")
+            }
+        }
     }
 }
 
@@ -91,7 +103,7 @@ impl ReplayConfig {
             if valid {
                 Ok(())
             } else {
-                Err(ConfigError(message()))
+                Err(ConfigError::Invalid(message()))
             }
         };
         require(self.workers > 0, &|| {
@@ -109,8 +121,9 @@ impl ReplayConfig {
         require(!self.observations.is_empty(), &|| {
             "observation_space is empty".into()
         })?;
-        for column in self.observations.iter().chain([&self.action]) {
-            require(column.row_bytes() > 0, &|| {
+        let columns = || self.observations.iter().chain([&self.action]);
+        for column in columns() {
+            require(!column.shape.contains(&0), &|| {
                 format!("{} has an empty shape {:?}", column.name, column.shape)
             })?;
         }
@@ -141,6 +154,25 @@ impl ReplayConfig {
             slots.is_some_and(|slots| slots < TARGET_WORKER_TIP as usize),
             &|| "a shard cannot hold 2**32 slots; use more shards or a smaller capacity".into(),
         )?;
+        // Safe Rust can only ask for zeroed pages in a way that aborts the process on failure, so
+        // ask for plain ones first. They are not touched, which makes this free.
+        let row_bytes = |column: &ColumnSpec| {
+            let axes = column.shape.iter().copied().chain([column.stack_len()]);
+            axes.fold(column.dtype.size(), usize::saturating_mul)
+        };
+        let widest = columns()
+            .map(row_bytes)
+            .fold(size_of::<SlotMeta>(), usize::max);
+        let bytes = widest.saturating_mul(ring.worker_capacity * ring.workers);
+        let mut probe = Vec::<u8>::new();
+        let granted = probe.try_reserve_exact(bytes).is_ok();
+        // The optimizer may drop an allocation that nobody looks at, and with it the failure.
+        black_box(&probe);
+        if !granted {
+            return Err(ConfigError::OutOfMemory {
+                capacity: self.capacity,
+            });
+        }
         if let Some(priority) = &self.priority {
             let PriorityConfig { alpha, eps, .. } = *priority;
             require(alpha.is_finite() && alpha >= 0.0, &|| {

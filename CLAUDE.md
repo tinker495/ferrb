@@ -20,6 +20,7 @@
 | Rust 린트 | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Rust 포맷 | `cargo fmt --all` |
 | Python 린트·타입 | `uv run ruff check . && uv run mypy` |
+| 스텁과 실제 모듈 비교 | `uv run python -m mypy.stubtest ferrb` |
 | wheel 빌드 | `uv run maturin build --release` |
 
 다른 가상환경에 editable로 설치할 때는 바인딩 크레이트의 매니페스트를 지정한다. 루트 `Cargo.toml`은 패키지가 없는 워크스페이스라 `-m Cargo.toml`은 실패한다.

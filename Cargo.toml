@@ -10,6 +10,8 @@ repository = "https://github.com/tinker495/ferrb"
 
 [workspace.dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+ferrb-core = { path = "crates/ferrb-core" }
+numpy = "0.30"
 parking_lot = "0.12"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
 rand_core = "0.10"

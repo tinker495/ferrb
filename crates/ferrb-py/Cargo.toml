@@ -16,6 +16,9 @@ test = false
 doctest = false
 
 [dependencies]
+ferrb-core.workspace = true
+numpy.workspace = true
+parking_lot.workspace = true
 pyo3.workspace = true
 
 [lints]

@@ -55,10 +55,11 @@ addopts = "-q"
 
 [tool.mypy]
 strict = true
-files = ["python"]
+files = ["python", "tests"]
 
 [tool.ruff]
 line-length = 100
+src = ["python"]
 target-version = "py311"
 # The specification is kept verbatim.
 extend-exclude = ["SPEC.md"]

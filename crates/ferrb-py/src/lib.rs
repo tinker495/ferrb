@@ -1,8 +1,18 @@
 //! Python extension module `ferrb._ferrb`.
 
-use pyo3::prelude::*;
+mod arguments;
+mod bindings;
+mod pool;
 
-#[pymodule]
-fn _ferrb(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("__version__", env!("CARGO_PKG_VERSION"))
+#[pyo3::pymodule]
+mod _ferrb {
+    #[pymodule_export]
+    use crate::bindings::{
+        ConcurrentPrioritizedReplayBuffer, PrioritizedReplayBuffer,
+        PrioritizedSequenceReplayBuffer, ReplayBuffer, SequenceReplayBuffer,
+    };
+
+    #[pymodule_export]
+    #[allow(non_upper_case_globals)]
+    const __version__: &str = env!("CARGO_PKG_VERSION");
 }
