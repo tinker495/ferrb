@@ -1,0 +1,22 @@
+[package]
+name = "ferrb-py"
+description = "PyO3 bindings for ferrb-core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_ferrb"
+crate-type = ["cdylib"]
+# An extension module links against no libpython, so it cannot host a Rust test binary.
+# Its behaviour is covered from Python in tests/.
+test = false
+doctest = false
+
+[dependencies]
+pyo3.workspace = true
+
+[lints]
+workspace = true

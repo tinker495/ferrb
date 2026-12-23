@@ -1,0 +1,10 @@
+[package]
+name = "ferrb-core"
+description = "Pure Rust replay buffer engine: per-worker rings, deferred n-step, 8-ary priority trees."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

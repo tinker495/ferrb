@@ -1,0 +1,67 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ferrb"
+description = "Rust replay buffers for reinforcement learning: n-step, frame stacking, prioritized and sequence sampling."
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/tinker495/ferrb"
+
+[tool.maturin]
+manifest-path = "crates/ferrb-py/Cargo.toml"
+module-name = "ferrb._ferrb"
+python-source = "python"
+strip = true
+
+[dependency-groups]
+dev = [
+    "gymnasium>=1.0",
+    "jax>=0.4.35",
+    "maturin>=1.9.4,<2",
+    "mypy",
+    "pytest",
+    "ruff",
+]
+bench = ["cpprb", "psutil"]
+
+[tool.uv]
+default-groups = ["dev"]
+# Rebuild the extension whenever the Rust sources change, so `uv run` never uses a stale module.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "crates/**/*.rs" },
+]
+
+[tool.uv.sources]
+cpprb = { git = "https://github.com/tinker495/cpprb", rev = "2b14f4b479b5ece1c83a1cba661b73505ad698ab" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.mypy]
+strict = true
+files = ["python"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# The specification is kept verbatim.
+extend-exclude = ["SPEC.md"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "NPY", "RUF", "UP", "W"]
