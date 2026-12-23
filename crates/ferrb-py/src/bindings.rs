@@ -268,9 +268,10 @@ impl ReplayBuffer {
             .store_mask
             .map(|mask| arguments::flags(mask, rows, "store_mask"))
             .transpose()?;
-        let priorities = step
-            .priorities
-            .map(|p| arguments::priorities(p, rows))
+        let config = self.replay.config().priority.as_ref();
+        let priorities = config
+            .zip(step.priorities)
+            .map(|(config, priorities)| arguments::priorities(priorities, rows, config))
             .transpose()?;
         let step = StepBatch {
             observations: &observations.iter().map(bytes).collect::<Vec<_>>(),
@@ -446,9 +447,14 @@ replay_class! {
         indexes: &Bound<'_, PyAny>,
         priorities: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let indexes = arguments::indexes(indexes)?;
-        let priorities = arguments::priorities(priorities, indexes.len())?;
         let replay = &slf.as_super().get().replay;
+        let config = replay.config().priority.as_ref();
+        let indexes = arguments::indexes(indexes)?;
+        let priorities = arguments::priorities(
+            priorities,
+            indexes.len(),
+            config.expect("this class is prioritized"),
+        )?;
         let updated = if indexes.len() >= DETACH_ROWS {
             slf.py().detach(|| replay.update_priorities(&indexes, &priorities))
         } else {

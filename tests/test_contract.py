@@ -240,6 +240,20 @@ def test_priorities_steer_sampling_and_weights(mode: str) -> None:
     np.testing.assert_allclose(batch["weights"], (scaled.min() / scaled[steps]) ** beta, rtol=1e-6)
 
 
+def test_without_eps_a_zero_priority_is_rejected() -> None:
+    buffer = make(ferrb.PrioritizedReplayBuffer, alpha=1.0, eps=0.0)
+    fill(buffer, 1, priorities=3.0)
+    fill(buffer, 1, start=1, priorities=1.0)
+    batch = buffer.sample(4000, 1.0)
+    first = batch["actions"][:, 0] == 0
+    assert np.mean(first) == pytest.approx(0.75, abs=0.03)
+    np.testing.assert_allclose(batch["weights"], np.where(first, 1 / 3, 1.0))
+    with pytest.raises(ValueError, match="not zero when eps is, got 0"):
+        fill(buffer, 1, start=2, priorities=0.0)
+    with pytest.raises(ValueError, match="not zero when eps is, got 0"):
+        buffer.update_priorities(batch["indexes"][:2], [1.0, 0.0])
+
+
 def test_one_seed_gives_one_history() -> None:
     def run(seed: int) -> list[Any]:
         buffer = make(ferrb.PrioritizedReplayBuffer, seed=seed)
@@ -279,8 +293,8 @@ STEP: dict[str, Any] = {
         ({"terminated": 1.0}, TypeError, "terminated has dtype float64"),
         ({"truncated": [False, True]}, ValueError, "truncated has shape"),
         ({"store_mask": [1]}, TypeError, "store_mask has dtype int64"),
-        ({"priorities": math.nan}, ValueError, "finite, got NaN"),
-        ({"priorities": [math.inf]}, ValueError, "finite, got inf"),
+        ({"priorities": math.nan}, ValueError, "finite, .* got NaN"),
+        ({"priorities": [math.inf]}, ValueError, "finite, .* got inf"),
     ],
 )
 def test_invalid_steps_are_rejected(
@@ -315,7 +329,7 @@ def test_observations_that_would_lose_precision_are_rejected() -> None:
         ({"n_step": 0}, ValueError, "n_step"),
         ({"gamma": math.nan}, ValueError, "gamma"),
         ({"alpha": -1.0}, ValueError, "alpha"),
-        ({"eps": 0.0}, ValueError, "eps"),
+        ({"eps": -1e-6}, ValueError, "eps"),
         ({"n_frames": 256}, ValueError, "n_frames"),
         ({"is_weight_mode": "max"}, ValueError, "global_min, batch_max"),
         ({"storage_mode": "arrow"}, ValueError, "linked_ring, explicit_next"),

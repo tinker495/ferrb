@@ -65,6 +65,7 @@ class ReplayBuffer:
             gamma: Discount inside an n-step reward. Learners bootstrap with ``gamma**n_step``.
             alpha: Priorities enter as ``(abs(priority) + eps) ** alpha``. Unused, like ``eps`` and
                 ``is_weight_mode``, by classes without priorities.
+            eps: Keeps transitions with a priority of zero in play. Without it, zero is rejected.
             compress_observations: Store one frame per step of every image observation
                 ``(H, W, C * n_frames)`` and rebuild the stacks in ``sample``. The stacks must hold
                 the oldest frame first and start by repeating the reset frame, as Gymnasium's do.

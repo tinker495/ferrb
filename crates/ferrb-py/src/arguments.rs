@@ -2,6 +2,7 @@
 
 use std::{fmt, iter, slice};
 
+use ferrb_core::replay::PriorityConfig;
 use ferrb_core::schema::DType;
 use numpy::prelude::*;
 use numpy::{PyArrayDescr, PyUntypedArray, dtype};
@@ -164,13 +165,19 @@ pub(crate) fn indexes(value: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     Ok(indexes.map(|&bytes| u64::from_ne_bytes(bytes)).collect())
 }
 
-/// One finite priority per row. Anything beyond `f32` is an error that blew up, not a priority.
-pub(crate) fn priorities(value: &Bound<'_, PyAny>, rows: usize) -> PyResult<Vec<f64>> {
+/// One priority per row that a buffer with this configuration can store.
+pub(crate) fn priorities(
+    value: &Bound<'_, PyAny>,
+    rows: usize,
+    config: &PriorityConfig,
+) -> PyResult<Vec<f64>> {
     let priorities = numbers(value, rows, "priorities")?;
-    let valid = f64::from(f32::MIN)..=f64::from(f32::MAX);
-    match priorities.iter().find(|p| !valid.contains(p)) {
+    match priorities
+        .iter()
+        .find(|&&priority| !config.accepts(priority))
+    {
         Some(invalid) => Err(PyValueError::new_err(format!(
-            "priorities must be finite, got {invalid}"
+            "priorities must be finite, and not zero when eps is, got {invalid}"
         ))),
         None => Ok(priorities),
     }

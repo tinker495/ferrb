@@ -39,8 +39,16 @@ pub struct PriorityConfig {
 }
 
 impl PriorityConfig {
+    /// Whether `priority` can be stored. Beyond `f32` it is an error that blew up, and a zero that
+    /// no `eps` lifts would hide its transition for good.
+    pub fn accepts(&self, priority: f64) -> bool {
+        let magnitude = priority.abs() as f32;
+        magnitude.is_finite() && (magnitude > 0.0 || self.eps > 0.0)
+    }
+
     /// Priority as the trees hold it.
     fn scale(&self, priority: f64) -> f64 {
+        debug_assert!(self.accepts(priority));
         (priority.abs() + self.eps).powf(self.alpha)
     }
 }
@@ -178,12 +186,16 @@ impl ReplayConfig {
             require(alpha.is_finite() && alpha >= 0.0, &|| {
                 format!("alpha must be finite and not negative, got {alpha}")
             })?;
-            require(eps.is_finite() && eps > 0.0, &|| {
-                format!("eps must be finite and positive, got {eps}")
+            require(eps.is_finite() && eps >= 0.0, &|| {
+                format!("eps must be finite and not negative, got {eps}")
             })?;
             // Zero would hide a transition for good, and an infinite sum would hide the others.
-            let smallest = priority.scale(0.0);
-            let largest = priority.scale(f64::from(f32::MAX)) * self.capacity as f64;
+            let smallest = priority.scale(if eps > 0.0 {
+                0.0
+            } else {
+                f32::from_bits(1).into()
+            });
+            let largest = priority.scale(f32::MAX.into()) * self.capacity as f64;
             require(smallest.is_normal() && largest.is_finite(), &|| {
                 format!("alpha {alpha} and eps {eps} do not keep priorities in range")
             })?;

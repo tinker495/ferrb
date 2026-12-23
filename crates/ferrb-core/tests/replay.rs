@@ -431,7 +431,14 @@ fn invalid_configurations_are_rejected() {
         (
             "eps",
             ReplayConfig {
-                priority: priority(0.6, 0.0),
+                priority: priority(0.6, -1e-6),
+                ..base()
+            },
+        ),
+        (
+            "alpha",
+            ReplayConfig {
+                priority: priority(8.0, 0.0),
                 ..base()
             },
         ),
@@ -446,13 +453,38 @@ fn invalid_configurations_are_rejected() {
         let error = Replay::new(config).expect_err(reason).to_string();
         assert!(error.contains(reason), "expected {reason:?} in {error:?}");
     }
-    assert!(
-        Replay::new(ReplayConfig {
+    for valid in [
+        ReplayConfig {
             capacity: 4 * 4,
             ..base()
-        })
-        .is_ok()
-    );
+        },
+        ReplayConfig {
+            priority: priority(0.6, 0.0),
+            ..base()
+        },
+    ] {
+        assert!(Replay::new(valid).is_ok());
+    }
+}
+
+#[test]
+fn priorities_that_would_hide_transitions_are_not_accepted() {
+    let config = |eps| PriorityConfig {
+        alpha: 0.6,
+        eps,
+        weight_mode: WeightMode::GlobalMin,
+    };
+    for eps in [0.0, 1e-6] {
+        for priority in [f64::NAN, f64::INFINITY, 1e39] {
+            assert!(!config(eps).accepts(priority));
+        }
+        for priority in [1e-30, -2.0, f32::MAX.into()] {
+            assert!(config(eps).accepts(priority));
+        }
+    }
+    assert!(config(1e-6).accepts(0.0));
+    assert!(!config(0.0).accepts(0.0));
+    assert!(!config(0.0).accepts(1e-60), "zero as f32");
 }
 
 #[test]
