@@ -65,10 +65,11 @@ impl RingConfig {
         self.n_step.max(self.window.future_steps)
     }
 
-    /// Smallest `worker_capacity` that always leaves something to sample: the newest `horizon`
-    /// steps may be incomplete and the oldest ones may have lost frames of their stack.
+    /// Smallest `worker_capacity` that always leaves something to sample. The newest
+    /// `horizon - 1` steps may be incomplete and the oldest `past_obs - 1` may have lost frames of
+    /// their stack; of the two slots left, at most one stands in for a skipped frame.
     pub fn min_worker_capacity(&self) -> usize {
-        self.window.past_obs + self.horizon() + 1
+        self.window.past_obs + self.horizon()
     }
 }
 

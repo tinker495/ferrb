@@ -113,12 +113,9 @@ impl<R: Reduce> PriorityTree for Tree8<R> {
         self.root = value;
     }
 
-    fn set_many(&mut self, writes: &[(u32, f64)]) {
-        if writes.is_empty() {
-            return;
-        }
+    fn set_many(&mut self, writes: impl IntoIterator<Item = (u32, f64)>) {
         self.touched.clear();
-        for &(leaf, value) in writes {
+        for (leaf, value) in writes {
             let leaf = leaf as usize;
             debug_assert!(
                 leaf < self.capacity,
@@ -129,6 +126,9 @@ impl<R: Reduce> PriorityTree for Tree8<R> {
             if self.touched.last() != Some(&(leaf / FANOUT)) {
                 self.touched.push(leaf / FANOUT);
             }
+        }
+        if self.touched.is_empty() {
+            return;
         }
         for (depth, &level) in self.levels.iter().enumerate() {
             let Some(&parents) = self.levels.get(depth + 1) else {
@@ -254,12 +254,8 @@ mod tests {
             sum.set(leaf, if active { value } else { 0.0 });
             min.set(leaf, if active { value } else { f64::INFINITY });
         }
-        let writes: Vec<_> = leaves(&sum)
-            .enumerate()
-            .map(|(leaf, value)| (leaf as u32, value))
-            .collect();
         let mut rebuilt = SumTree8::new(CAPACITY);
-        rebuilt.set_many(&writes);
+        rebuilt.set_many((0..).zip(leaves(&sum)));
         assert_eq!(rebuilt.root().to_bits(), sum.root().to_bits());
         assert_eq!(min.root(), leaves(&min).fold(f64::INFINITY, f64::min));
     }
@@ -277,7 +273,7 @@ mod tests {
                 for &(leaf, value) in &writes {
                     one_by_one.set(leaf as usize, value);
                 }
-                batched.set_many(&writes);
+                batched.set_many(writes);
                 assert_eq!(one_by_one.root().to_bits(), batched.root().to_bits());
                 assert!(leaves(&one_by_one).eq(leaves(&batched)));
             }

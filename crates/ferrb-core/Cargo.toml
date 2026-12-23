@@ -7,8 +7,10 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+parking_lot.workspace = true
 rand_core.workspace = true
 rand_xoshiro.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

@@ -13,7 +13,7 @@ use ferrb_core::ring::{
 use ferrb_core::schema::{ColumnSpec, DType, PadPolicy, StorageMode, WindowSpec};
 
 fn check(harness: &Harness, sampleable: &BTreeMap<u32, Option<f64>>) {
-    let (ring, reference) = (&harness.ring, &harness.reference);
+    let (ring, reference) = (&harness.ring, &harness.streams.reference);
     let mut ready = 0;
     for (worker, abs_step, slot) in harness.held() {
         let meta = ring.meta(slot);
@@ -66,6 +66,7 @@ fn check(harness: &Harness, sampleable: &BTreeMap<u32, Option<f64>>) {
 fn run(config: &RingConfig, steps: usize, seed: u64) {
     let mut harness = Harness::new(config.clone(), seed);
     let mut sampleable = BTreeMap::new();
+    let mut started = vec![false; config.workers];
     for _ in 0..steps {
         harness.step();
         for event in &harness.events {
@@ -82,6 +83,13 @@ fn run(config: &RingConfig, steps: usize, seed: u64) {
             }
         }
         check(&harness, &sampleable);
+        // Samplers count on it: once a ring has something to sample, it never runs dry.
+        for (worker, started) in started.iter_mut().enumerate() {
+            let slots = worker * config.worker_capacity..(worker + 1) * config.worker_capacity;
+            let ready = slots.clone().any(|slot| harness.ring.is_ready(slot));
+            assert!(ready || !*started, "worker {worker} ran dry");
+            *started = ready;
+        }
     }
 }
 

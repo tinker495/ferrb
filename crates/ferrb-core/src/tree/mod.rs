@@ -10,7 +10,7 @@ pub trait PriorityTree: Send + Sync {
     fn set(&mut self, leaf: usize, value: f64);
     /// Applies `writes` in order, so the last write to a leaf wins, and refreshes each ancestor
     /// once per run of neighbouring leaves.
-    fn set_many(&mut self, writes: &[(u32, f64)]);
+    fn set_many(&mut self, writes: impl IntoIterator<Item = (u32, f64)>);
     /// Reduction over every leaf.
     fn root(&self) -> f64;
 }

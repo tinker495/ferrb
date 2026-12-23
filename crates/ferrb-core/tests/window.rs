@@ -2,79 +2,21 @@
 
 mod common;
 
-use common::{Harness, Recorded, config};
+use common::{Buffers, Harness, Recorded, config};
 use ferrb_core::ring::RingConfig;
-use ferrb_core::schema::{PadPolicy, StorageMode, WindowSpec};
-use ferrb_core::window::{Outcome, WindowRows};
-
-/// Owned output buffers for the harness schema.
-struct Buffers {
-    observations: [Vec<u8>; 2],
-    actions: Vec<u8>,
-    rewards: Vec<f32>,
-    next_observations: [Vec<u8>; 2],
-    terminateds: Vec<f32>,
-    sequence_terminateds: Vec<bool>,
-    filled: Vec<bool>,
-}
-
-const OBSERVATION_BYTES: [usize; 2] = [common::PIXELS * common::FRAMES, 12];
-
-fn columns(buffers: &mut [Vec<u8>; 2]) -> Vec<&mut [u8]> {
-    buffers.iter_mut().map(Vec::as_mut_slice).collect()
-}
-
-impl Buffers {
-    fn new(rows: usize, window: &WindowSpec) -> Self {
-        // Garbage, so that a skipped write shows.
-        let steps = window.future_steps + usize::from(window.mask_future);
-        let filler = |count: usize| OBSERVATION_BYTES.map(|bytes| vec![0xAA; count * bytes]);
-        Self {
-            observations: filler(rows * steps),
-            actions: vec![0xAA; rows * window.future_steps * 8],
-            rewards: vec![f32::NAN; rows * window.future_steps],
-            next_observations: filler(rows),
-            terminateds: vec![f32::NAN; rows],
-            sequence_terminateds: vec![true; rows * window.future_steps],
-            filled: vec![true; rows * window.future_steps],
-        }
-    }
-
-    fn rows(&mut self, rows: usize, window: &WindowSpec) -> WindowRows<'_> {
-        WindowRows {
-            rows,
-            observations: columns(&mut self.observations),
-            actions: &mut self.actions,
-            rewards: &mut self.rewards,
-            outcome: if window.mask_future {
-                Outcome::Sequence {
-                    terminateds: &mut self.sequence_terminateds,
-                    filled: &mut self.filled,
-                }
-            } else {
-                Outcome::Transition {
-                    next_observations: columns(&mut self.next_observations),
-                    terminateds: &mut self.terminateds,
-                }
-            },
-        }
-    }
-
-    fn action(&self, at: usize) -> i64 {
-        i64::from_le_bytes(self.actions[at * 8..(at + 1) * 8].try_into().unwrap())
-    }
-}
+use ferrb_core::schema::{PadPolicy, StorageMode};
 
 /// Row `at` of every observation column equals `expected`.
-fn assert_observation(buffers: &[Vec<u8>; 2], at: usize, expected: &[Vec<u8>; 2], context: &str) {
-    for ((buffer, bytes), expected) in buffers.iter().zip(OBSERVATION_BYTES).zip(expected) {
+fn assert_observation(buffers: &[Vec<u8>], at: usize, expected: &[Vec<u8>; 2], context: &str) {
+    for (buffer, expected) in buffers.iter().zip(expected) {
+        let bytes = expected.len();
         assert_eq!(&buffer[at * bytes..(at + 1) * bytes], expected, "{context}");
     }
 }
 
 /// Gathers every sampleable step in one batch and compares it with the reference.
 fn check(harness: &Harness) {
-    let (ring, reference) = (&harness.ring, &harness.reference);
+    let (ring, reference) = (&harness.ring, &harness.streams.reference);
     let window = reference.config.window;
     let picks: Vec<_> = harness
         .held()
@@ -84,10 +26,11 @@ fn check(harness: &Harness) {
         return;
     }
     let slots: Vec<u32> = picks.iter().map(|&(.., slot)| slot as u32).collect();
-    let mut buffers = Buffers::new(slots.len(), &window);
+    let config = &reference.config;
+    let mut buffers = Buffers::new(slots.len(), &config.observations, &config.action, &window);
     {
         // Through every entry point: a split-off chunk, then two runs inside the rest.
-        let mut rest = buffers.rows(slots.len(), &window);
+        let mut rest = buffers.window_rows();
         let (chunk, tail) = slots.split_at(slots.len() / 3);
         if !chunk.is_empty() {
             ring.gather(chunk, &mut rest.split_first(chunk.len()), 0);
