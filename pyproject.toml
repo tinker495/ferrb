@@ -55,7 +55,12 @@ addopts = "-q"
 
 [tool.mypy]
 strict = true
-files = ["python", "tests"]
+files = ["python", "tests", "benchmarks"]
+
+[[tool.mypy.overrides]]
+# Neither ships type information.
+module = ["cpprb", "psutil"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100

@@ -16,6 +16,7 @@
 | --- | --- |
 | 코어 테스트 (Python 불필요) | `cargo test --workspace --release` |
 | 코어 마이크로벤치마크 | `cargo bench -p ferrb-core` |
+| 성능 게이트 (SPEC 6.2, cpprb와 비교, 유휴 상태에서 약 1분 30초) | `uv run --group bench python -m benchmarks` |
 | Python 계약 테스트 | `uv run pytest` |
 | Rust 린트 | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Rust 포맷 | `cargo fmt --all` |

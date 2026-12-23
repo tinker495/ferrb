@@ -298,7 +298,7 @@ class PrioritizedReplayBuffer:
 
 ### 6.3 `jaxbl` 통합 및 배포 게이트
 
-* `jax-baseline/pyproject.toml`에서 `tinker495/cpprb` Git 의존성 완전 제거 (`IMPALA` Ray 경로는 본 단계에서 유지).
+* `jax-baseline/pyproject.toml`에서 `tinker495/cpprb` Git 의존성 완전 제거 (`IMPALA`도 Sebulba로 전환하고 Ray 의존성도 함께 제거).
 * `dpg` (`SAC`, `TD7`, `FlashSAC`), `qnet` (`DQN`, `C51`, `SPR`, `BBF`), Sebulba 재설계 `apex-qnet` (`APE_X_DQN`, `APE_X_C51`, `APE_X_QRDQN`), `apex-dpg` (`APE_X_DDPG`, `APE_X_TD3`) 전부 `--strict_transfers` 스모크 통과 및 `APE_X_DQN`/`APE_X_QRDQN` IS weight 적용 복원.
 * `maturin build --release`로 `abi3-py311` wheel 생성 후 격리된 venv에서 `pip install` 및 import 성공.
 
