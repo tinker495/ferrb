@@ -163,6 +163,12 @@ impl BoundaryRows {
         self.row_of_slot[slot] = row;
         row as usize
     }
+
+    /// Row read by `slot`, and the slot whose step it follows.
+    pub(crate) fn lookup(&self, slot: usize) -> (usize, usize) {
+        let row = self.row_of_slot[slot] as usize;
+        (row, self.owners[row] as usize)
+    }
 }
 
 #[derive(Debug)]
@@ -176,6 +182,8 @@ pub(crate) struct ObservationColumn {
     pub(crate) boundary: GrowableRows,
     /// Newest `next_obs` of each worker, with every stacked frame.
     pub(crate) tip: MemoryColumn,
+    /// A zero frame, for stacks padded with zeros.
+    pub(crate) blank: Box<[u8]>,
 }
 
 impl ObservationColumn {
@@ -191,12 +199,18 @@ impl ObservationColumn {
             next,
             boundary: GrowableRows::new(spec.row_bytes()),
             tip: MemoryColumn::new(config.workers, spec.stacked_bytes()),
+            blank: vec![0; spec.row_bytes()].into_boxed_slice(),
         }
     }
 
-    /// Row `row` of a batch of observations as the caller sees them.
+    /// Bytes of one observation as the caller sees it, with every stacked frame.
+    pub(crate) fn bytes(&self) -> usize {
+        self.tip.row_bytes()
+    }
+
+    /// Row `row` of a batch of such observations.
     fn select<'a>(&self, observations: &'a [u8], row: usize) -> &'a [u8] {
-        let bytes = self.tip.row_bytes();
+        let bytes = self.bytes();
         &observations[row * bytes..(row + 1) * bytes]
     }
 }

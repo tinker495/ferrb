@@ -42,7 +42,6 @@ impl FrameLayout {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn interleave(self, frames: &[&[u8]], stack: &mut [u8]) {
         if self.is_packed_u32()
             && let [a, b, c, d] = frames

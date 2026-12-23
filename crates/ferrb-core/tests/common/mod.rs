@@ -82,6 +82,7 @@ pub struct Step {
 
 pub struct EnvStream {
     rng: StreamRng,
+    pad: PadPolicy,
     /// Oldest first.
     frames: Vec<Vec<u8>>,
     state: Vec<u8>,
@@ -90,11 +91,12 @@ pub struct EnvStream {
 }
 
 impl EnvStream {
-    pub fn new(seed: u64, stream: u64) -> Self {
+    pub fn new(seed: u64, stream: u64, pad: PadPolicy) -> Self {
         let mut rng = StreamRng::split(seed, stream);
         let steps = (rng.next_u64() >> 1) as i64;
         Self {
             rng,
+            pad,
             frames: Vec::new(),
             state: Vec::new(),
             steps,
@@ -129,7 +131,13 @@ impl EnvStream {
         match gap {
             Gap::None => {}
             Gap::Reset => {
-                self.frames = vec![self.bytes(PIXELS); FRAMES];
+                let first = self.bytes(PIXELS);
+                let padding = match self.pad {
+                    PadPolicy::RepeatFirst => first.clone(),
+                    PadPolicy::Zero => vec![0; PIXELS],
+                };
+                self.frames = vec![padding; FRAMES - 1];
+                self.frames.push(first);
                 self.state = self.bytes(STATE_BYTES);
             }
             Gap::SkippedFrame => self.advance(),
@@ -267,7 +275,7 @@ impl Harness {
         Self {
             ring: RingStore::new(config.clone()),
             envs: (0..config.workers as u64)
-                .map(|w| EnvStream::new(seed, w))
+                .map(|worker| EnvStream::new(seed, worker, config.window.pad_past))
                 .collect(),
             reference: Reference::new(config),
             events: Vec::new(),
@@ -282,7 +290,7 @@ impl Harness {
         let mask: Vec<bool> = (0..workers).map(|_| self.rng.below(10) != 0).collect();
         let priorities: Option<Vec<f64>> =
             (self.rng.below(2) == 0).then(|| (0..workers).map(|_| self.rng.unit()).collect());
-        let mut dummies = EnvStream::new(self.rng.next_u64(), 0);
+        let mut dummies = EnvStream::new(self.rng.next_u64(), 0, PadPolicy::RepeatFirst);
         let steps: Vec<Step> = self
             .envs
             .iter_mut()

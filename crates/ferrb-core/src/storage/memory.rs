@@ -88,6 +88,10 @@ impl GrowableRows {
         }
     }
 
+    pub(crate) fn row(&self, row: usize) -> &[u8] {
+        self.chunks[row / ROWS_PER_CHUNK].read_row(row % ROWS_PER_CHUNK)
+    }
+
     /// The row to write, allocated together with every row before it.
     pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
         while self.chunks.len() <= row / ROWS_PER_CHUNK {

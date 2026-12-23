@@ -8,3 +8,4 @@ pub mod rng;
 pub mod schema;
 pub mod storage;
 pub mod tree;
+pub mod window;
