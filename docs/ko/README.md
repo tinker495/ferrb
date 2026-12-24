@@ -24,7 +24,7 @@ pip install "git+https://github.com/tinker495/ferrb"
 uv add "git+https://github.com/tinker495/ferrb"
 ```
 
-`v0.1.0`부터는 [GitHub Releases](https://github.com/tinker495/ferrb/releases)에서 Linux(x86_64, aarch64)와 macOS(aarch64)용 wheel을 제공한다. wheel에는 Rust 툴체인이 필요 없으며, 플랫폼별 wheel 하나로 CPython 3.11 이상을 모두 지원한다.
+`v0.1.0`부터는 [GitHub Releases](https://github.com/tinker495/ferrb/releases)에서 wheel을 제공하며, 현재는 Linux(`x86_64`, `aarch64`)용만 있다. wheel에는 Rust 툴체인이 필요 없으며, 플랫폼별 wheel 하나로 CPython 3.11 이상을 모두 지원한다. macOS에서는 Rust 1.93 이상을 갖추고 위와 같이 소스에서 설치한다.
 
 ## 빠른 시작
 
