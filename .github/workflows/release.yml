@@ -22,7 +22,7 @@ jobs:
         include:
           - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64 }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
-          - { name: macos-aarch64, runner: macos-latest, target: aarch64 }
+          # macOS arm64 wheels are temporarily disabled: GitHub-hosted macOS runners time out on capacity.
     steps:
       - uses: actions/checkout@v7
       # The crate's `abi3-py311` feature makes this one wheel for Python 3.11 and later.

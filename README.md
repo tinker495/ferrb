@@ -25,7 +25,7 @@ pip install "git+https://github.com/tinker495/ferrb"
 uv add "git+https://github.com/tinker495/ferrb"
 ```
 
-From `v0.1.0` on, [GitHub Releases](https://github.com/tinker495/ferrb/releases) carry prebuilt wheels for Linux (x86_64, aarch64) and macOS (aarch64). They need no Rust toolchain, and the wheel of a platform serves CPython 3.11 and later.
+From `v0.1.0` on, [GitHub Releases](https://github.com/tinker495/ferrb/releases) carry prebuilt wheels for Linux (`x86_64`, `aarch64`) only, for now. They need no Rust toolchain, and the wheel of a platform serves CPython 3.11 and later. On macOS, install from source with Rust 1.93 or later, as above.
 
 ## Quickstart
 
