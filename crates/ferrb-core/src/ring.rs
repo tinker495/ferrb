@@ -54,22 +54,20 @@ pub struct RingConfig {
     pub observations: Vec<ColumnSpec>,
     pub action: ColumnSpec,
     pub n_step: usize,
+    /// Steps from a slot on, itself included, that must be known before it can be sampled, unless
+    /// its episode ends earlier. At least `n_step`.
+    pub horizon: usize,
     pub gamma: f64,
     pub window: WindowSpec,
     pub storage_mode: StorageMode,
 }
 
 impl RingConfig {
-    /// Steps from a slot on, itself included, that must be known before it can be sampled.
-    pub fn horizon(&self) -> usize {
-        self.n_step.max(self.window.future_steps)
-    }
-
     /// Smallest `worker_capacity` that always leaves something to sample. The newest
     /// `horizon - 1` steps may be incomplete and the oldest `past_obs - 1` may have lost frames of
     /// their stack; of the two slots left, at most one stands in for a skipped frame.
     pub fn min_worker_capacity(&self) -> usize {
-        self.window.past_obs + self.horizon()
+        self.window.past_obs + self.horizon
     }
 }
 
@@ -233,6 +231,8 @@ pub struct RingStore {
     pub(crate) meta: Vec<SlotMeta>,
     pub(crate) observations: Vec<ObservationColumn>,
     pub(crate) actions: MemoryColumn,
+    /// `f32` reward of every single step, next to the n-step sums in `meta`.
+    rewards: MemoryColumn,
     pub(crate) boundaries: BoundaryRows,
     workers: Vec<WorkerRing>,
     ready: usize,
@@ -249,6 +249,10 @@ impl RingStore {
             config.worker_capacity >= config.min_worker_capacity(),
             "worker rings too small"
         );
+        assert!(
+            config.horizon >= config.n_step,
+            "an n-step window must fit into the horizon"
+        );
         let workers = (0..config.workers)
             .map(|_| WorkerRing {
                 head: 0,
@@ -262,7 +266,7 @@ impl RingStore {
                         reward: 0.0,
                         priority: None
                     };
-                    config.horizon()
+                    config.horizon
                 ],
             })
             .collect();
@@ -274,6 +278,7 @@ impl RingStore {
                 .map(|spec| ObservationColumn::new(spec, &config))
                 .collect(),
             actions: MemoryColumn::new(slots, config.action.row_bytes()),
+            rewards: MemoryColumn::new(slots, size_of::<f32>()),
             boundaries: BoundaryRows {
                 row_of_slot: vec![0; slots],
                 owners: Vec::new(),
@@ -296,6 +301,18 @@ impl RingStore {
 
     pub fn is_ready(&self, slot: usize) -> bool {
         self.meta[slot].flags & FLAG_READY != 0
+    }
+
+    /// Reward of the step at `slot` alone.
+    pub(crate) fn reward(&self, slot: usize) -> f32 {
+        let bytes = self.rewards.read_row(slot).try_into();
+        f32::from_ne_bytes(bytes.expect("a reward is one f32"))
+    }
+
+    /// Steps recorded from `slot` on, itself included, up to the worker's newest.
+    pub(crate) fn recorded_from(&self, slot: usize) -> usize {
+        let head = self.workers[slot / self.config.worker_capacity].head;
+        (head - self.meta[slot].abs_step) as usize
     }
 
     /// Steps of `worker` among which every sampleable one lies. The few exceptions inside, steps
@@ -382,6 +399,8 @@ impl RingStore {
             slot,
             &step.actions[row * action_bytes..(row + 1) * action_bytes],
         );
+        self.rewards
+            .write_row(slot, &(step.rewards[row] as f32).to_ne_bytes());
 
         let ring = &mut self.workers[worker];
         self.meta[slot] = SlotMeta {
@@ -629,12 +648,11 @@ mod tests {
             observations: vec![column.clone()],
             action: column,
             n_step: 3,
+            horizon: 3,
             gamma: 0.99,
             window: WindowSpec {
                 past_obs: 1,
-                future_steps: 1,
                 pad_past: PadPolicy::RepeatFirst,
-                mask_future: false,
             },
             storage_mode: StorageMode::LinkedRing,
         });

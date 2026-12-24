@@ -102,7 +102,7 @@ def time_sample_and_update(library: Library, batch_size: int, rows: int) -> Timi
     seconds = []
     for _ in range(ROUNDS[library]):
         buffer, _ = filled(library, humanoid(1, prioritized=True), rows)
-        assert isinstance(buffer, ferrb.PrioritizedReplayBuffer | CpprbBuffer)
+        assert isinstance(buffer, ferrb.ReplayBuffer | CpprbBuffer)
         for call in range(WARM_UP_CALLS + calls):
             start = time.perf_counter()
             batch = buffer.sample(batch_size)

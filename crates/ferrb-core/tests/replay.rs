@@ -14,7 +14,7 @@ fn sample(replay: &Replay, rows: usize, beta: f64) -> Buffers {
     let config = replay.config();
     let mut batch = world::buffers(rows, config);
     replay
-        .sample(beta, batch.batch_rows(config.priority.is_some()))
+        .sample(beta, false, batch.batch_rows(config.priority.is_some()))
         .unwrap();
     batch
 }
@@ -299,10 +299,16 @@ fn unknown_indexes_are_rejected_before_anything_changes() {
 fn an_empty_buffer_cannot_be_sampled() {
     let replay = Replay::new(world::config(2, 1, 100, Some(0.6))).unwrap();
     let mut batch = world::buffers(4, replay.config());
-    assert_eq!(replay.sample(0.4, batch.batch_rows(true)), Err(EmptyReplay));
+    assert_eq!(
+        replay.sample(0.4, false, batch.batch_rows(true)),
+        Err(EmptyReplay)
+    );
     world::add(&replay, 0, 2, 0, None).unwrap();
     assert!(replay.is_empty(), "a three-step window needs three steps");
-    assert_eq!(replay.sample(0.4, batch.batch_rows(true)), Err(EmptyReplay));
+    assert_eq!(
+        replay.sample(0.4, false, batch.batch_rows(true)),
+        Err(EmptyReplay)
+    );
 }
 
 #[test]
@@ -377,22 +383,24 @@ fn invalid_configurations_are_rejected() {
             },
         ),
         (
-            "sequence_length",
+            "horizon",
             ReplayConfig {
-                window: WindowSpec {
-                    future_steps: 0,
-                    ..window
-                },
+                horizon: 0,
                 ..base()
             },
         ),
         (
-            "n_step must be 1",
+            "horizon must be at least n_step",
             ReplayConfig {
-                window: WindowSpec {
-                    mask_future: true,
-                    ..window
-                },
+                horizon: 2,
+                ..base()
+            },
+        ),
+        (
+            "needs 6",
+            ReplayConfig {
+                capacity: 4 * 5,
+                horizon: 5,
                 ..base()
             },
         ),
@@ -500,6 +508,7 @@ fn only_ready_transitions_are_sampled_from_compressed_frames() {
             observations: ring.observations.clone(),
             action: ring.action.clone(),
             n_step: ring.n_step,
+            horizon: ring.horizon,
             gamma: ring.gamma,
             window: ring.window,
             storage_mode: ring.storage_mode,
@@ -520,9 +529,9 @@ fn only_ready_transitions_are_sampled_from_compressed_frames() {
             if ready.is_empty() {
                 continue;
             }
-            let mut batch = Buffers::new(256, &ring.observations, &ring.action, &ring.window);
+            let mut batch = Buffers::new(256, &ring.observations, &ring.action, None);
             replay
-                .sample(0.4, batch.batch_rows(priority.is_some()))
+                .sample(0.4, false, batch.batch_rows(priority.is_some()))
                 .unwrap();
             for row in 0..batch.rows {
                 let (worker, step) = ready[&batch.action(row)];
@@ -538,4 +547,57 @@ fn only_ready_transitions_are_sampled_from_compressed_frames() {
             }
         }
     }
+}
+
+/// Author: Claude (coding agent), for v0.2.
+///
+/// Learners such as SPR's auxiliary losses want unweighted batches from the prioritized buffer they
+/// already have. Such draws must ignore the priorities entirely, across shards and inside them,
+/// and must not disturb the prioritized draws that follow.
+#[test]
+fn uniform_draws_from_a_prioritized_buffer_ignore_the_priorities() {
+    let replay = Replay::new(world::config(5, 3, 5 * 40, Some(1.0))).unwrap();
+    for worker in 0..5 {
+        for step in 0..12 + 25 * worker {
+            let priority = if step % 3 == 0 { 1e3 } else { 1e-3 };
+            world::add(&replay, worker, 1, step, Some(&[priority])).unwrap();
+        }
+    }
+    let ready = replay.len();
+    let mut counts = HashMap::new();
+    let mut batch = world::buffers(600, replay.config());
+    for _ in 0..1000 {
+        replay.sample(0.4, true, batch.batch_rows(false)).unwrap();
+        for row in 0..600 {
+            *counts.entry(world::check_row(&batch, row)).or_insert(0.0) += 1.0;
+        }
+    }
+    assert_eq!(counts.len(), ready);
+    for (step, count) in counts {
+        let frequency: f64 = count / 600_000.0;
+        assert!(
+            (frequency * ready as f64 - 1.0).abs() < 0.2,
+            "{step:?}: {frequency}"
+        );
+    }
+    let batch = sample(&replay, 600, 0.4);
+    let heavy = (0..600).filter(|&row| world::check_row(&batch, row).1.is_multiple_of(3));
+    assert!(heavy.count() > 590, "priorities steer again");
+}
+
+/// Author: Claude (coding agent), for v0.2.
+///
+/// A buffer without priorities draws uniformly whether or not the call asks for it, and asking must
+/// not change the batch that a seed gives.
+#[test]
+fn asking_a_uniform_buffer_for_uniform_draws_changes_nothing() {
+    let draw = |uniform| {
+        let replay = filled(world::config(5, 3, 5 * 40, None), |_| 50);
+        let mut batch = world::buffers(700, replay.config());
+        replay
+            .sample(0.4, uniform, batch.batch_rows(false))
+            .unwrap();
+        batch
+    };
+    assert_eq!(draw(false), draw(true));
 }

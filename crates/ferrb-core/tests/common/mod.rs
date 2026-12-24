@@ -13,6 +13,7 @@ pub const FRAMES: usize = 4;
 const STATE_BYTES: usize = 3 * 4;
 
 /// A frame-stacked image next to a plain vector. Uncompressed, the image is a plain column too.
+/// `sequence` is the length of the sequences that the ring keeps complete.
 pub fn config(
     workers: usize,
     worker_capacity: usize,
@@ -44,12 +45,11 @@ pub fn config(
             frame_stack: None,
         },
         n_step,
+        horizon: n_step.max(sequence.unwrap_or(1)),
         gamma: 0.9,
         window: WindowSpec {
             past_obs: if compress { FRAMES } else { 1 },
-            future_steps: sequence.unwrap_or(1),
             pad_past: PadPolicy::RepeatFirst,
-            mask_future: sequence.is_some(),
         },
         storage_mode,
     }
@@ -235,7 +235,7 @@ impl Reference {
 
     pub fn is_ready(&self, worker: usize, abs_step: usize) -> bool {
         let steps = &self.workers[worker];
-        let horizon = self.config.horizon();
+        let horizon = self.config.horizon;
         let window = &steps[abs_step..steps.len().min(abs_step + horizon)];
         !steps[abs_step].filler
             && abs_step + 1 >= self.held(worker).start + steps[abs_step].depth
@@ -383,7 +383,8 @@ impl Harness {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Buffers {
     pub rows: usize,
-    window: WindowSpec,
+    /// `Some` holds sequences of that many steps.
+    length: Option<usize>,
     action_bytes: usize,
     pub observations: Vec<Vec<u8>>,
     pub actions: Vec<u8>,
@@ -405,7 +406,7 @@ impl Buffers {
         rows: usize,
         observations: &[ColumnSpec],
         action: &ColumnSpec,
-        window: &WindowSpec,
+        length: Option<usize>,
     ) -> Self {
         // Garbage, so that a skipped write shows.
         let garbage = |count: usize| -> Vec<Vec<u8>> {
@@ -414,16 +415,12 @@ impl Buffers {
                 .map(|spec| vec![0xAA; count * spec.stacked_bytes()])
                 .collect()
         };
-        let steps = rows * window.future_steps;
+        let steps = rows * length.unwrap_or(1);
         Self {
             rows,
-            window: *window,
+            length,
             action_bytes: action.row_bytes(),
-            observations: garbage(if window.mask_future {
-                steps + rows
-            } else {
-                rows
-            }),
+            observations: garbage(if length.is_some() { steps + rows } else { rows }),
             actions: vec![0xAA; steps * action.row_bytes()],
             rewards: vec![-7.0; steps],
             next_observations: garbage(rows),
@@ -446,16 +443,16 @@ impl Buffers {
                 observations: columns(&mut self.observations),
                 actions: &mut self.actions,
                 rewards: &mut self.rewards,
-                outcome: if self.window.mask_future {
-                    Outcome::Sequence {
+                outcome: match self.length {
+                    Some(length) => Outcome::Sequence {
+                        length,
                         terminateds: &mut self.sequence_terminateds,
                         filled: &mut self.filled,
-                    }
-                } else {
-                    Outcome::Transition {
+                    },
+                    None => Outcome::Transition {
                         next_observations: columns(&mut self.next_observations),
                         terminateds: &mut self.terminateds,
-                    }
+                    },
                 },
             },
             priority: prioritized.then_some(PriorityRows {
@@ -508,12 +505,11 @@ pub mod world {
                 frame_stack: None,
             },
             n_step: N_STEP,
+            horizon: N_STEP,
             gamma: GAMMA,
             window: WindowSpec {
                 past_obs: 1,
-                future_steps: 1,
                 pad_past: PadPolicy::RepeatFirst,
-                mask_future: false,
             },
             storage_mode: StorageMode::LinkedRing,
             priority: alpha.map(|alpha| PriorityConfig {
@@ -526,7 +522,7 @@ pub mod world {
     }
 
     pub fn buffers(rows: usize, config: &ReplayConfig) -> Buffers {
-        Buffers::new(rows, &config.observations, &config.action, &config.window)
+        Buffers::new(rows, &config.observations, &config.action, None)
     }
 
     fn observation(worker: usize, step: usize, is_final: bool) -> Vec<u8> {

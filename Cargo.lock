@@ -190,7 +190,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "ferrb-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "parking_lot",
@@ -201,9 +201,10 @@ dependencies = [
 
 [[package]]
 name = "ferrb-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ferrb-core",
+ "libc",
  "numpy",
  "parking_lot",
  "pyo3",

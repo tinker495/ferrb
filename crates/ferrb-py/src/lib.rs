@@ -2,15 +2,16 @@
 
 mod arguments;
 mod bindings;
+mod memory;
 mod pool;
+mod prefetch;
 
 #[pyo3::pymodule]
 mod _ferrb {
     #[pymodule_export]
-    use crate::bindings::{
-        ConcurrentPrioritizedReplayBuffer, PrioritizedReplayBuffer,
-        PrioritizedSequenceReplayBuffer, ReplayBuffer, SequenceReplayBuffer,
-    };
+    use crate::bindings::ReplayBuffer;
+    #[pymodule_export]
+    use crate::prefetch::Prefetcher;
 
     #[pymodule_export]
     #[allow(non_upper_case_globals)]

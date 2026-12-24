@@ -2,6 +2,8 @@
 
 # `ferrb` 구현 명세서
 
+> 1–7절은 v0.1을 구현할 때의 명세다. v0.2에서 달라진 내용은 [8절](#8-v02-변경-사항)에 있으며, 앞 절과 다르면 8절을 따른다.
+
 ## 1. 프로젝트 정의 및 저장소 규칙
 
 * **패키지 / 저장소명:** `ferrb` (Python import: `ferrb`, Rust workspace crates: `ferrb-core`, `ferrb-py`)
@@ -310,7 +312,35 @@ class PrioritizedReplayBuffer:
 
 Phase 1 코딩 중 아래 항목을 미리 구현하지 말되, 위에서 정의한 `ColumnStore`, `WindowSpec`, `SlotMeta.birth_step`, `ShardRouter` 인터페이스를 깨뜨리지 않도록 유지한다.
 
-1. **Zero-Copy & GPU 파이프라인:** `DLPack 1.0` 출력 (`PyTorch`/`JAX` 무복사), CUDA Pinned Host Memory `BatchPool`, 백그라운드 스레드 Double-Buffered Prefetcher.
+1. **Zero-Copy & GPU 파이프라인:** `DLPack 1.0` 출력 (`PyTorch`/`JAX` 무복사), CUDA Pinned Host Memory `BatchPool`, 백그라운드 스레드 Double-Buffered Prefetcher. (뒤의 두 항목은 v0.2에서 구현했다. DLPack 출력은 여전히 구현하지 않는다.)
 2. **로보틱스 데이터 & 인덱싱:** `WindowSpec` 기반 Action Chunking `(H_obs, H_act)` + `action_is_pad` 마스크, HER/Contrastive 기하분포 미래 시점 `t+k` 샘플링, `Arrow/Lance` Read-only `ColumnStore`(LeRobot v3.0 직결), `VideoClipRef` 지연 디코더.
 3. **초대규모 스토리지:** `MmapColumn` + Linux `io_uring` 비동기 랜덤 I/O 백엔드.
 4. **최신 리플레이 이론:** `O2OEnsembleRouter`(Offline Read-only + Online Ring 혼합), `StratifiedRouter`(분위수 버킷), `FreshAnchoredRouter`, `StalenessEvictor`(Age Decay / Hard Eviction), `RateLimiter`(UTD 백프레셔).
+
+---
+
+## 8. v0.2 변경 사항
+
+### 8.1 단일 `ReplayBuffer` (4.1절 대체)
+
+`ferrb`는 `ReplayBuffer`와 `Prefetcher`만 export 한다. 나머지 네 클래스는 제거했고, 기능은 모두 `ReplayBuffer`의 인자와 메서드로 옮겼다.
+
+* **우선순위:** `alpha: float | None = None`. `None`이면 트리를 만들지 않고, `eps`·`is_weight_mode`·`priorities`·`update_priorities()`는 `ValueError`를 낸다. `0.0` 이상이면 PER로 동작한다.
+* **메서드:** `add`, `add_worker`, `sample`, `sample_sequences(batch_size, length, beta=0.4)`, `update_priorities`, `prefetch`.
+* **균등 추출:** `uniform=True`는 PER 버퍼에서도 우선순위를 무시하고 뽑으며, 배치에 `weights`와 `indexes`를 넣지 않는다. 우선순위로 뽑고 가중치만 1로 만드는 `beta=0.0`과는 다르다.
+* **인덱스:** `update_priorities`는 `uint64` 인덱스만 받고, 다른 dtype에는 `TypeError`를 낸다.
+
+### 8.2 전이와 시퀀스의 공존 (2.1절, 3절 4항 대체)
+
+* 스텝별 보상을 `float32` 컬럼에 따로 저장한다(100만 스텝당 4 MB). 따라서 `n_step > 1`인 버퍼에서도 시퀀스를 뽑을 수 있다. `SlotMeta`는 32바이트를 유지한다.
+* 슬롯은 `horizon`개 스텝이 확보되거나 에피소드가 먼저 끝나면 활성화된다. `horizon`의 기본값은 `n_step`이고, 그보다 작을 수 없다.
+* 시퀀스 길이는 `sample_sequences`를 호출할 때 정한다. `horizon`보다 긴 시퀀스가 worker의 최신 스텝을 넘어가면 그 뒤는 `filled=False`로 표시하고 마지막 스텝을 반복한다. `horizon=K`로 두면 v0.1의 시퀀스 버퍼와 똑같이 동작한다.
+* `WindowSpec`에는 `past_obs`와 `pad_past`만 남는다. `future_steps`와 `mask_future`는 제거했다.
+
+### 8.3 배치 메모리와 `Prefetcher` (4.3절 보충)
+
+* **정렬:** 배치의 모든 배열은 64바이트 경계에서 시작한다. 단, `allocator`를 쓰면 할당기가 정한다.
+* **`pool_memory="pinned"`:** `libcudart`를 실행 중에 `dlopen`으로 찾아 `cudaHostAlloc`으로 할당한다. 실패하면 대체 동작 없이 `RuntimeError`를 낸다. 빌드할 때는 링크하지 않는다.
+* **`allocator`:** 사용자 함수가 배열을 할당한다. shape, dtype, 연속성, 쓰기 가능 여부, 메모리 겹침을 검사하며, `pool_memory="pinned"`와 함께 쓸 수 없다.
+* **`BatchPool`:** 배치 크기, 시퀀스 길이, 가중치 유무의 조합마다 배열을 따로 두고, 최근에 쓴 8가지 조합만 보관한다.
+* **`Prefetcher`:** 백그라운드 스레드가 최대 `depth`개의 배치를 미리 뽑아 `transform`까지 적용한다. 전용 풀은 출력마다 배열을 `depth + 2`개 둔다. 소비자가 쓰는 배치와 직전 배치까지 고려한 개수다.

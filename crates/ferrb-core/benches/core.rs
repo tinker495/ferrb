@@ -116,13 +116,12 @@ impl Workload {
                 shards: workers.min(16),
                 window: WindowSpec {
                     past_obs: spec.stack_len(),
-                    future_steps: 1,
                     pad_past: PadPolicy::RepeatFirst,
-                    mask_future: false,
                 },
                 observations: vec![spec],
                 action,
                 n_step,
+                horizon: n_step,
                 gamma: 0.99,
                 storage_mode: StorageMode::LinkedRing,
                 priority: Some(PriorityConfig {
@@ -238,7 +237,7 @@ impl Batch {
                 indexes: &mut self.indexes,
             }),
         };
-        replay.sample(0.4, rows).unwrap();
+        replay.sample(0.4, false, rows).unwrap();
     }
 }
 

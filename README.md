@@ -10,8 +10,9 @@
 - **Uniform and prioritized replay (PER)**, with importance weights and `f64` priority trees that do not drift.
 - **n-step returns** that stop at episode ends and keep `terminated` and `truncated` apart.
 - **Frame stack compression**: one stored frame per step, rebuilt bit for bit when sampled.
-- **Sequence replay** of `K + 1` observations for SPR- and BBF-style learners.
+- **Sequence replay** of `K + 1` observations for SPR- and BBF-style learners, from the same buffer as transitions.
 - **Concurrent PER**: actor threads write while learner threads sample, for Sebulba- and APE-X-style training.
+- **Fast hand-over to JAX and PyTorch**: 64-byte aligned or CUDA-pinned batches, and a background thread that draws and transfers them ahead.
 
 ## Installation
 
@@ -40,13 +41,14 @@ import ferrb
 WORKERS, N_STEP, GAMMA = 8, 3, 0.99
 
 envs = gym.make_vec("CartPole-v1", num_envs=WORKERS)
-buffer = ferrb.PrioritizedReplayBuffer(
+buffer = ferrb.ReplayBuffer(
     100_000,  # slots over all workers
     {"unified_obs": (4,)},
     (1,),
     worker_size=WORKERS,
     n_step=N_STEP,
     gamma=GAMMA,
+    alpha=0.6,  # prioritized; leave it out to sample uniformly
 )
 
 obs, _ = envs.reset(seed=0)
@@ -76,19 +78,28 @@ buffer.update_priorities(batch["indexes"], td_errors)
 
 At an episode end, `nxtobs_t` must be the final observation, not the one after the reset. Gymnasium's default autoreset mode returns it that way, followed by the dummy step that `store_mask` skips.
 
-## Buffers
+## One buffer for every use
 
-| Class | Samples | Use it for |
-| --- | --- | --- |
-| `ReplayBuffer` | Transitions, uniformly | DQN, SAC, TD3 |
-| `PrioritizedReplayBuffer` | Transitions, by priority | PER, Rainbow-style agents |
-| `SequenceReplayBuffer` | Sequences of `K` steps, uniformly | SPR-style learners without priorities |
-| `PrioritizedSequenceReplayBuffer` | Sequences of `K` steps, by the priority of the first | SPR, BBF |
-| `ConcurrentPrioritizedReplayBuffer` | Transitions, by priority | Actor threads that call `add_worker(worker_id, ...)` |
+`ReplayBuffer` stores steps, and each call decides what to draw from them:
 
-All classes take the same constructor arguments, and the sequence classes also require `sequence_length`. The [type stubs](python/ferrb/__init__.pyi) document every argument, and `sample` returns a dict of NumPy arrays:
+| Method | Does |
+| --- | --- |
+| `add(...)` | Records one step of all workers |
+| `add_worker(worker_id, ...)` | Records one step of one worker, from actor threads that run side by side |
+| `sample(batch_size)` | Draws transitions, for DQN, SAC, TD3 or Rainbow |
+| `sample_sequences(batch_size, length)` | Draws sequences of `length` (`K`) steps, for SPR or BBF |
+| `update_priorities(indexes, priorities)` | Sets new priorities |
+| `prefetch(batch_size, ...)` | Draws batches of either kind ahead, in a background thread |
 
-| Key | Transitions | Sequences |
+Three constructor arguments decide how it samples:
+
+- **`alpha`** turns on priorities. With `None`, the default, sampling is uniform, and everything that has to do with priorities raises `ValueError`. A prioritized buffer still draws a uniform batch on request, with `uniform=True`.
+- **`n_step`** applies to transitions only. Sequences carry the reward of each step.
+- **`horizon`** is the number of steps that must follow a slot before it is sampled, `n_step` by default. Sequences that reach past the newest step are cut there, and `filled` marks the missing part. Set `horizon` to your sequence length to avoid such sequences.
+
+The [type stubs](python/ferrb/__init__.pyi) document every argument. Batches are dicts of NumPy arrays:
+
+| Key | `sample` | `sample_sequences` |
 | --- | --- | --- |
 | `obses` | dict of `(B, *obs)` | dict of `(B, K + 1, *obs)` |
 | `nxtobses` | dict of `(B, *obs)` | – |
@@ -96,10 +107,48 @@ All classes take the same constructor arguments, and the sequence classes also r
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |
 | `terminateds` | `float32 (B, 1)` | `bool (B, K)` |
 | `filled` | – | `bool (B, K)` |
-| `weights`, `indexes` (prioritized) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
+| `weights`, `indexes` (drawn by priority) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
-With `reuse_pool=True`, the default, a later `sample` writes over the arrays of earlier batches, but only once nothing refers to them any more.
+With `reuse_pool=True`, the default, later batches are written over the arrays of earlier ones, but only once nothing refers to them any more.
 
+### Upgrading from v0.1
+
+`ReplayBuffer` replaces the four other classes:
+
+| v0.1 | v0.2 |
+| --- | --- |
+| `PrioritizedReplayBuffer(...)` | `ReplayBuffer(..., alpha=0.6)` |
+| `ConcurrentPrioritizedReplayBuffer(...)` | `ReplayBuffer(..., alpha=0.6)` |
+| `SequenceReplayBuffer(..., sequence_length=K)`, `sample(B)` | `ReplayBuffer(..., horizon=K)`, `sample_sequences(B, K)` |
+| `PrioritizedSequenceReplayBuffer(..., sequence_length=K)`, `sample(B)` | `ReplayBuffer(..., horizon=K, alpha=0.6)`, `sample_sequences(B, K)` |
+
+`update_priorities` now only accepts `uint64` indexes, because JAX silently narrows them to `uint32` on its devices.
+
+## Feeding a GPU
+
+`prefetch` draws the next batches and moves them to the device while the learner computes on the current one:
+
+```python
+import jax
+
+
+def to_device(batch):
+    indexes = batch.pop("indexes")  # stays on the host, for update_priorities
+    return jax.device_put(batch), indexes
+
+
+with buffer.prefetch(256, depth=2, transform=to_device) as batches:
+    for _, (batch, indexes) in zip(range(1_000), batches):
+        td_errors = train_step(batch)  # yours
+        buffer.update_priorities(indexes, td_errors)
+```
+
+Up to `depth` batches are drawn before the priorities of the current one are updated. Because the thread runs beside your own, two runs with the same seed can differ.
+
+`pool_memory="pinned"` puts batches into page-locked memory, which CUDA copies faster. It finds `libcudart` at run time and raises `RuntimeError` if there is none. `allocator=` takes a function that allocates the arrays in some other way.
+
+- **With JAX, start with the default `"aligned"`.** JAX copies every batch through a buffer of its own, so pinned memory gains nothing. This setting, made before JAX first uses the GPU, turns the extra copy off, but measure your whole training step before you keep it: `jax.config.update("jax_pjrt_client_create_options", {"should_stage_host_to_device_transfers": False})`.
+- **PyTorch:** keep a reference to the batch until a `non_blocking=True` copy is complete. PyTorch does not keep one, and `ferrb` may otherwise write the next batch into the same memory.
 ## What the buffer guarantees
 
 1. **Termination is not truncation.** Only `terminated` stops the bootstrap. Both end the n-step window and keep the true final observation.
@@ -125,23 +174,23 @@ Measured on a Ryzen 7 7800X3D under WSL2 with Python 3.11.18 and NumPy 2.4.6. Ti
 
 | Operation | `ferrb` | `cpprb` | Limit |
 | --- | --- | --- | --- |
-| `add`, 1 worker, uniform | 0.751 / 0.434 µs | 11.507 / 10.856 µs | 2 µs |
-| `add`, 1 worker, PER, 3-step | 0.635 / 0.493 µs | 115.259 / 105.094 µs | 2 µs |
-| `add`, 8 workers, uniform | 0.334 / 0.214 µs per worker | 1.545 / 1.457 µs per worker | 0.5 µs |
-| `add`, 8 workers, PER, 3-step | 0.423 / 0.296 µs per worker | 121.942 / 118.844 µs per worker | 0.5 µs |
-| `add`, 64 workers, uniform | 0.396 / 0.269 µs per worker | 0.372 / 0.350 µs per worker | 0.5 µs |
-| `add`, 64 workers, PER, 3-step | 0.431 / 0.301 µs per worker | 119.290 / 117.593 µs per worker | 0.5 µs |
-| `add`, 256 workers, uniform | 0.410 / 0.307 µs per worker | **0.243 / 0.240 µs per worker** | 0.5 µs |
-| `add`, 256 workers, PER, 3-step | 0.474 / 0.363 µs per worker | 122.592 / 119.339 µs per worker | 0.5 µs |
-| `sample(512)` + `update_priorities` | 0.160 / 0.153 ms | 0.340 / 0.332 ms | 0.3 ms |
-| `sample(16384)` + `update_priorities` | 3.385 / 3.330 ms | 11.818 / 11.690 ms | 7 ms |
-| Memory, one million Atari steps | 6.689 GiB (7.182 GB) | 32.980 GiB (35.412 GB), extrapolated | 7 GiB |
+| `add`, 1 worker, uniform | 0.601 / 0.451 µs | 11.875 / 11.199 µs | 2 µs |
+| `add`, 1 worker, PER, 3-step | 0.664 / 0.527 µs | 129.550 / 114.536 µs | 2 µs |
+| `add`, 8 workers, uniform | 0.338 / 0.215 µs per worker | 1.643 / 1.532 µs per worker | 0.5 µs |
+| `add`, 8 workers, PER, 3-step | 0.428 / 0.298 µs per worker | 128.973 / 124.830 µs per worker | 0.5 µs |
+| `add`, 64 workers, uniform | 0.408 / 0.283 µs per worker | 0.353 / 0.333 µs per worker | 0.5 µs |
+| `add`, 64 workers, PER, 3-step | 0.402 / 0.285 µs per worker | 114.954 / 112.818 µs per worker | 0.5 µs |
+| `add`, 256 workers, uniform | 0.401 / 0.309 µs per worker | **0.230 / 0.223 µs per worker** | 0.5 µs |
+| `add`, 256 workers, PER, 3-step | 0.443 / 0.348 µs per worker | 126.333 / 125.929 µs per worker | 0.5 µs |
+| `sample(512)` + `update_priorities` | 0.149 / 0.143 ms | 0.369 / 0.363 ms | 0.3 ms |
+| `sample(16384)` + `update_priorities` | 3.324 / 3.298 ms | 12.478 / 12.449 ms | 7 ms |
+| Memory, one million Atari steps | 6.690 GiB (7.184 GB) | 32.980 GiB (35.412 GB), extrapolated | 7 GiB |
 
 Read these numbers with the following in mind:
 
 - **`cpprb` is faster at uniform `add` with many workers.** It wins at 256 workers, and its mean is slightly lower at 64.
-- **A full buffer samples more slowly.** Once all one million slots are in use, `sample(512)` with its update takes 0.352 / 0.345 ms, which is over the 0.3 ms limit. The limits apply to 50,000 stored rows.
-- **The margin for 256 prioritized workers is about 5%.** A slower or busier machine can miss that limit.
+- **A full buffer samples more slowly.** Once all one million slots are in use, `sample(512)` with its update takes 0.316 / 0.309 ms, which is over the 0.3 ms limit. The limits apply to 50,000 stored rows.
+- **The means of prioritized `add` lie close to their limit.** Over 20 processes they ranged from 0.395 to 0.471 µs for 8 workers and from 0.440 to 0.486 µs for 256. A short disturbance can push one past it: in one of three full runs, 8 workers took 0.520 µs.
 - **`cpprb` has no multi-worker n-step mode**, so the suite completes the transitions of each worker in a small `cpprb` buffer of its own before copying them to the shared one.
 - **Memory** is the resident size of a fresh process that stored one million `84x84x4 uint8` stacks with PER and 3-step returns. The raw frames alone take 6.571 GiB. The `cpprb` value covers the buffer alone and is ten times the 3.541 GB measured for 100,000 steps, with current observations compressed and next observations stored whole.
 
@@ -150,7 +199,7 @@ Read these numbers with the following in mind:
 | Crate | Role |
 | --- | --- |
 | [`crates/ferrb-core`](crates/ferrb-core) | The engine in pure Rust: rings, n-step returns, trees, shards and window rebuilding. It has no Python dependency and is `#![forbid(unsafe_code)]`. |
-| [`crates/ferrb-py`](crates/ferrb-py) | The PyO3 bindings: argument checks, NumPy conversion, GIL handling and `BatchPool`, which reuses output arrays. |
+| [`crates/ferrb-py`](crates/ferrb-py) | The PyO3 bindings: argument checks, NumPy conversion, GIL handling, `BatchPool`, which reuses output arrays, and `Prefetcher`, which draws batches ahead. |
 
 ## Contributing
 

@@ -1,5 +1,5 @@
 //! Rebuilds what a sample shows from the slots of a ring: transitions with their n-step
-//! successor, frame stacks, and `(K + 1)`-step sequences.
+//! successor, frame stacks, and sequences of any length.
 
 use std::ops::Range;
 
@@ -7,14 +7,14 @@ use crate::ring::{
     FLAG_BOUNDARY, FLAG_TERMINATED, ObservationColumn, RingStore, TARGET_BOUNDARY,
     TARGET_WORKER_TIP,
 };
-use crate::schema::PadPolicy;
+use crate::schema::{PadPolicy, StorageMode};
 use crate::storage::ColumnStore;
 
 /// Output buffers of a batch. Each holds `rows` rows, in the same order.
 #[derive(Debug)]
 pub struct WindowRows<'a> {
     pub rows: usize,
-    /// One buffer per observation column: a stacked observation per row, or `K + 1` of them.
+    /// One buffer per observation column: a stacked observation per row, or `length + 1` of them.
     pub observations: Vec<&'a mut [u8]>,
     pub actions: &'a mut [u8],
     pub rewards: &'a mut [f32],
@@ -28,12 +28,24 @@ pub enum Outcome<'a> {
         next_observations: Vec<&'a mut [u8]>,
         terminateds: &'a mut [f32],
     },
-    /// `K` consecutive steps. Past an episode end `filled` is false and the last real step
-    /// repeats, so the observation at the first unfilled index is still what it led to.
+    /// `length` consecutive steps with their own rewards. Past an episode end, or past the newest
+    /// step of the worker, `filled` is false and the last real step repeats, so the observation at
+    /// the first unfilled index is still what it led to.
     Sequence {
+        length: usize,
         terminateds: &'a mut [bool],
         filled: &'a mut [bool],
     },
+}
+
+impl Outcome<'_> {
+    /// Transitions that a row spans from its slot on.
+    pub(crate) fn steps(&self) -> usize {
+        match self {
+            Self::Transition { .. } => 1,
+            Self::Sequence { length, .. } => *length,
+        }
+    }
 }
 
 /// Splits `buffer`, holding `rows` rows, after its first `count` rows.
@@ -64,9 +76,11 @@ impl<'a> WindowRows<'a> {
                 terminateds: take_rows(terminateds, rows, count),
             },
             Outcome::Sequence {
+                length,
                 terminateds,
                 filled,
             } => Outcome::Sequence {
+                length: *length,
                 terminateds: take_rows(terminateds, rows, count),
                 filled: take_rows(filled, rows, count),
             },
@@ -116,7 +130,8 @@ impl RingStore {
                 for (column, buffer) in self.observations.iter().zip(next_observations) {
                     let dst = select(buffer, rows, range.clone());
                     for (&slot, dst) in slots.iter().zip(dst.chunks_exact_mut(column.bytes())) {
-                        self.write_successor(column, slot as usize, &mut frames, dst);
+                        let target = self.meta[slot as usize].target_slot;
+                        self.write_successor(column, slot as usize, target, &mut frames, dst);
                     }
                 }
                 self.actions.gather_rows(slots, actions);
@@ -128,18 +143,19 @@ impl RingStore {
                 }
             }
             Outcome::Sequence {
+                length,
                 terminateds,
                 filled,
             } => {
-                let depth = self.config.window.future_steps;
+                let length = *length;
                 let lengths: Vec<_> = slots
                     .iter()
-                    .map(|&slot| self.sequence_len(slot as usize))
+                    .map(|&slot| self.filled_steps(slot as usize, length))
                     .collect();
                 for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
                     let bytes = column.bytes();
                     let dst = select(buffer, rows, range.clone());
-                    let sequences = dst.chunks_exact_mut((depth + 1) * bytes);
+                    let sequences = dst.chunks_exact_mut((length + 1) * bytes);
                     for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
                         for (step, dst) in dst.chunks_exact_mut(bytes).take(len).enumerate() {
                             let slot = self.later(slot as usize, step);
@@ -147,8 +163,14 @@ impl RingStore {
                         }
                         let last = self.later(slot as usize, len - 1);
                         let after = len * bytes..(len + 1) * bytes;
-                        self.write_successor(column, last, &mut frames, &mut dst[after.clone()]);
-                        for padding in len + 1..=depth {
+                        self.write_successor(
+                            column,
+                            last,
+                            self.step_target(last),
+                            &mut frames,
+                            &mut dst[after.clone()],
+                        );
+                        for padding in len + 1..=length {
                             dst.copy_within(after.clone(), padding * bytes);
                         }
                     }
@@ -157,13 +179,12 @@ impl RingStore {
                 let terminateds = select(terminateds, rows, range.clone());
                 let filled = select(filled, rows, range);
                 for (row, (&slot, &len)) in slots.iter().zip(&lengths).enumerate() {
-                    for step in 0..depth {
+                    for step in 0..length {
                         let slot = self.later(slot as usize, step.min(len - 1));
-                        let at = row * depth + step;
+                        let at = row * length + step;
                         actions[at * action_bytes..(at + 1) * action_bytes]
                             .copy_from_slice(self.actions.read_row(slot));
-                        // With one-step returns the cached reward is the step's own.
-                        rewards[at] = self.meta[slot].nstep_reward;
+                        rewards[at] = self.reward(slot);
                         terminateds[at] = self.meta[slot].flags & FLAG_TERMINATED != 0;
                         filled[at] = step < len;
                     }
@@ -172,12 +193,25 @@ impl RingStore {
         }
     }
 
-    /// Steps of the sequence window at `slot` that belong to its episode.
-    fn sequence_len(&self, slot: usize) -> usize {
-        let depth = self.config.window.future_steps;
-        (1..depth)
+    /// Steps of the `length` from `slot` on that are recorded and belong to its episode.
+    fn filled_steps(&self, slot: usize, length: usize) -> usize {
+        let recorded = length.min(self.recorded_from(slot));
+        (1..recorded)
             .find(|&len| self.meta[self.later(slot, len - 1)].flags & FLAG_BOUNDARY != 0)
-            .unwrap_or(depth)
+            .unwrap_or(recorded)
+    }
+
+    /// What the step at `slot` alone led to, in the terms of `SlotMeta::target_slot`.
+    fn step_target(&self, slot: usize) -> u32 {
+        if self.config.storage_mode == StorageMode::ExplicitNext {
+            slot as u32
+        } else if self.meta[slot].flags & FLAG_BOUNDARY != 0 {
+            TARGET_BOUNDARY
+        } else if self.recorded_from(slot) == 1 {
+            TARGET_WORKER_TIP
+        } else {
+            self.later(slot, 1) as u32
+        }
     }
 
     /// Slot `steps` after `slot` in the same ring.
@@ -221,15 +255,16 @@ impl RingStore {
         layout.interleave(frames, dst);
     }
 
-    /// Writes the observation that the n-step window at `slot` ends on.
+    /// Writes the observation that a window at `slot` ends on, which `target` points to.
     fn write_successor<'a>(
         &'a self,
         column: &'a ObservationColumn,
         slot: usize,
+        target: u32,
         frames: &mut Vec<&'a [u8]>,
         dst: &mut [u8],
     ) {
-        match self.meta[slot].target_slot {
+        match target {
             TARGET_WORKER_TIP => {
                 let worker = slot / self.config.worker_capacity;
                 dst.copy_from_slice(column.tip.read_row(worker));

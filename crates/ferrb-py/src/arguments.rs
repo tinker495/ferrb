@@ -156,10 +156,27 @@ pub(crate) fn numbers(value: &Bound<'_, PyAny>, rows: usize, name: &str) -> PyRe
     })
 }
 
-/// The indexes of a sampled batch.
+/// The indexes of a sampled batch. Narrower integers are no indexes: `jax.device_put` drops the
+/// upper half without `jax_enable_x64`, and what remains names other transitions.
 pub(crate) fn indexes(value: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     let name = format_args!("indexes");
-    let array = contiguous(value, &dtype::<u64>(value.py()), name)?;
+    let py = value.py();
+    let expected = dtype::<u64>(py);
+    let value = match value.cast::<PyUntypedArray>() {
+        Ok(array) => array.clone(),
+        Err(_) => py
+            .import(intern!(py, "numpy"))?
+            .call_method1(intern!(py, "asarray"), (value,))?
+            .cast_into()?,
+    };
+    if !value.dtype().is_equiv_to(&expected) {
+        return Err(PyTypeError::new_err(format!(
+            "indexes has dtype {}, expected the uint64 indexes of a batch; keep them on the host \
+             when the batch moves to a device",
+            value.dtype()
+        )));
+    }
+    let array = contiguous(&value, &expected, name)?;
     check_shape(&array, array.len(), &[], name)?;
     let indexes = bytes(&array).as_chunks().0.iter();
     Ok(indexes.map(|&bytes| u64::from_ne_bytes(bytes)).collect())

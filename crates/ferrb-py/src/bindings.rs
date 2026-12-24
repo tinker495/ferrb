@@ -1,4 +1,4 @@
-//! The Python classes: constructor arguments, GIL handling and error mapping around the core.
+//! `ReplayBuffer`: constructor arguments, GIL handling and error mapping around the core.
 //!
 //! No call acquires or releases the GIL while it holds a shard lock, so a thread waiting for a
 //! shard with the GIL held cannot deadlock with the one that owns the shard.
@@ -12,37 +12,17 @@ use numpy::PyUntypedArray;
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
+use pyo3::{PyTraverseError, PyVisit};
 
 use crate::arguments::{self, Column, bytes, choice};
-use crate::pool::BatchPool;
+use crate::memory::{BufferBackend, Cuda};
+use crate::pool::{self, BatchKind, BatchPool, PoolCache};
+use crate::prefetch::{Job, Prefetcher};
 
 /// From this many rows on, the work outweighs handing the GIL over and back.
 const DETACH_ROWS: usize = 64;
 /// Every batch visits every shard, so more of them stop paying off.
 const DEFAULT_SHARDS: usize = 16;
-
-/// Constructor arguments, common to all classes but for the last two.
-struct Options<'a, 'py> {
-    capacity: i64,
-    observation_space: &'a Bound<'py, PyDict>,
-    action_shape: Vec<usize>,
-    observation_dtypes: Option<HashMap<String, String>>,
-    action_dtype: &'a str,
-    worker_size: i64,
-    num_shards: Option<i64>,
-    n_step: i64,
-    gamma: f64,
-    alpha: f64,
-    eps: f64,
-    compress_observations: bool,
-    n_frames: i64,
-    is_weight_mode: &'a str,
-    storage_mode: &'a str,
-    reuse_pool: bool,
-    seed: i128,
-    sequence_length: Option<i64>,
-    prioritized: bool,
-}
 
 /// Arguments of one `add` call.
 struct Step<'a, 'py> {
@@ -54,6 +34,38 @@ struct Step<'a, 'py> {
     truncated: Option<&'a Bound<'py, PyAny>>,
     store_mask: Option<&'a Bound<'py, PyAny>>,
     priorities: Option<&'a Bound<'py, PyAny>>,
+}
+
+/// Checked arguments of a batch.
+#[derive(Clone, Copy)]
+pub(crate) struct Request {
+    rows: usize,
+    /// `Some` asks for sequences of that many transitions.
+    length: Option<usize>,
+    beta: f64,
+    uniform: bool,
+}
+
+impl Request {
+    fn new(batch_size: i64, length: Option<i64>, beta: f64, uniform: bool) -> PyResult<Self> {
+        let at_least_one = |value, name| match count(value, name)? {
+            0 => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
+            value => Ok(value),
+        };
+        if !(beta.is_finite() && beta >= 0.0) {
+            return Err(PyValueError::new_err(format!(
+                "beta must be finite and not negative, got {beta}"
+            )));
+        }
+        Ok(Self {
+            rows: at_least_one(batch_size, "batch_size")?,
+            length: length
+                .map(|length| at_least_one(length, "length"))
+                .transpose()?,
+            beta,
+            uniform,
+        })
+    }
 }
 
 fn count(value: i64, name: &str) -> PyResult<usize> {
@@ -91,134 +103,61 @@ fn observation_spec(
     Ok(spec)
 }
 
-/// Transitions with uniform sampling.
+/// Transitions and sequences, drawn uniformly or in proportion to their priority.
 #[pyclass(frozen, subclass, module = "ferrb")]
 pub(crate) struct ReplayBuffer {
     replay: Replay,
     observation_keys: Vec<Py<PyString>>,
     observations: Vec<Column>,
     action: Column,
-    pool: BatchPool,
+    pools: PoolCache,
+    reuse_pool: bool,
+    memory: BufferBackend,
 }
 
-/// Transitions sampled in proportion to their priority.
-#[pyclass(frozen, subclass, extends = ReplayBuffer, module = "ferrb")]
-pub(crate) struct PrioritizedReplayBuffer;
-
-/// Sequences of consecutive transitions with uniform sampling.
-#[pyclass(frozen, subclass, extends = ReplayBuffer, module = "ferrb")]
-pub(crate) struct SequenceReplayBuffer;
-
-/// Sequences sampled in proportion to the priority of their first transition.
-#[pyclass(frozen, subclass, extends = PrioritizedReplayBuffer, module = "ferrb")]
-pub(crate) struct PrioritizedSequenceReplayBuffer;
-
-/// A prioritized buffer that actor threads fill one worker at a time while others sample.
-#[pyclass(frozen, subclass, extends = PrioritizedReplayBuffer, module = "ferrb")]
-pub(crate) struct ConcurrentPrioritizedReplayBuffer;
-
 impl ReplayBuffer {
-    fn build(py: Python<'_>, options: Options<'_, '_>) -> PyResult<Self> {
-        let frames = match u8::try_from(options.n_frames) {
-            Ok(frames @ 1..) => (options.compress_observations && frames > 1).then_some(frames),
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "n_frames must be between 1 and 255, got {}",
-                    options.n_frames
-                )));
-            }
-        };
-        let mut dtypes = options.observation_dtypes.unwrap_or_default();
-        let (mut observation_keys, mut observations, mut specs) = (vec![], vec![], vec![]);
-        for (key, shape) in options.observation_space {
-            let name: String = key.extract()?;
-            let shape: Vec<usize> = shape.extract()?;
-            let default = if shape.len() >= 3 { "uint8" } else { "float32" };
-            let dtype = dtypes.remove(&name).unwrap_or_else(|| default.into());
-            let (column, dtype) = Column::new(py, &dtype, shape)?;
-            specs.push(observation_spec(&name, &column.shape, dtype, frames)?);
-            observation_keys.push(PyString::intern(py, &name).unbind());
-            observations.push(column);
+    fn kind(&self, request: &Request) -> BatchKind {
+        BatchKind {
+            length: request.length,
+            weighted: self.replay.config().priority.is_some() && !request.uniform,
         }
-        if let Some(unknown) = dtypes.keys().next() {
-            return Err(PyValueError::new_err(format!(
-                "observation_dtypes names {unknown:?}, which is not in observation_space"
-            )));
-        }
-        let past_obs = specs.iter().map(ColumnSpec::stack_len).max().unwrap_or(1);
-        if frames.is_some() && past_obs == 1 {
-            return Err(PyValueError::new_err(
-                "compress_observations needs an image observation of shape (H, W, C * n_frames)",
-            ));
-        }
+    }
 
-        let (action, action_dtype) = Column::new(py, options.action_dtype, options.action_shape)?;
-        let sequence_length = match options.sequence_length {
-            Some(length) => Some(count(length, "sequence_length")?),
-            None => None,
+    /// A pool of up to `slots` arrays per output, or of none if they are not to be reused.
+    fn new_pool(&self, py: Python<'_>, kind: BatchKind, slots: usize) -> BatchPool {
+        let slots = if self.reuse_pool { slots } else { 0 };
+        BatchPool::new(py, &self.observations, &self.action, kind, slots)
+    }
+
+    /// Draws a batch into arrays of `pool`. `detach` releases the GIL whatever the size.
+    pub(crate) fn draw<'py>(
+        &self,
+        py: Python<'py>,
+        pool: &BatchPool,
+        request: &Request,
+        detach: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let &Request {
+            rows,
+            beta,
+            uniform,
+            ..
+        } = request;
+        let mut batch = pool.take(py, rows, &self.memory)?;
+        let output = batch.as_rows();
+        let sampled = if detach || rows >= DETACH_ROWS || self.replay.rebuilds_frames() {
+            py.detach(|| self.replay.sample(beta, uniform, output))
+        } else {
+            self.replay.sample(beta, uniform, output)
         };
-        let workers = count(options.worker_size, "worker_size")?;
-        let weight_modes = [
-            ("global_min", WeightMode::GlobalMin),
-            ("batch_max", WeightMode::BatchMax),
-        ];
-        let storage_modes = [
-            ("linked_ring", StorageMode::LinkedRing),
-            ("explicit_next", StorageMode::ExplicitNext),
-        ];
-        let priority = PriorityConfig {
-            alpha: options.alpha,
-            eps: options.eps,
-            weight_mode: choice("is_weight_mode", options.is_weight_mode, &weight_modes)?,
-        };
-        let config = ReplayConfig {
-            capacity: count(options.capacity, "capacity")?,
-            workers,
-            shards: match options.num_shards {
-                Some(shards) => count(shards, "num_shards")?,
-                None => workers.min(DEFAULT_SHARDS),
-            },
-            observations: specs,
-            action: ColumnSpec {
-                name: "action".into(),
-                shape: action.shape.clone(),
-                dtype: action_dtype,
-                frame_stack: None,
-            },
-            n_step: count(options.n_step, "n_step")?,
-            gamma: options.gamma,
-            window: WindowSpec {
-                past_obs,
-                future_steps: sequence_length.unwrap_or(1),
-                pad_past: PadPolicy::RepeatFirst,
-                mask_future: sequence_length.is_some(),
-            },
-            storage_mode: choice("storage_mode", options.storage_mode, &storage_modes)?,
-            priority: options.prioritized.then_some(priority),
-            seed: u64::try_from(options.seed).map_err(|_| {
-                let seed = options.seed;
-                PyValueError::new_err(format!("seed must fit in 64 bits, unsigned; got {seed}"))
-            })?,
-        };
-        let replay = Replay::new(config).map_err(|error| match error {
-            ConfigError::Invalid(reason) => PyValueError::new_err(reason),
-            ConfigError::OutOfMemory { .. } => PyMemoryError::new_err(error.to_string()),
-        })?;
-        let pool = BatchPool::new(
-            py,
-            &observations,
-            &action,
-            sequence_length,
-            options.prioritized,
-            options.reuse_pool,
-        );
-        Ok(Self {
-            replay,
-            observation_keys,
-            observations,
-            action,
-            pool,
-        })
+        sampled.map_err(value_error)?;
+        batch.into_dict(py, &self.observation_keys)
+    }
+
+    fn draw_pooled<'py>(&self, py: Python<'py>, request: &Request) -> PyResult<Bound<'py, PyDict>> {
+        let kind = self.kind(request);
+        let pool = self.pools.get(kind, || self.new_pool(py, kind, pool::KEPT));
+        self.draw(py, &pool, request, false)
     }
 
     fn observation_rows<'py>(
@@ -251,6 +190,12 @@ impl ReplayBuffer {
             .collect()
     }
 
+    fn priority_config(&self) -> PyResult<&PriorityConfig> {
+        self.replay.config().priority.as_ref().ok_or_else(|| {
+            PyValueError::new_err("a buffer without alpha samples uniformly and has no priorities")
+        })
+    }
+
     /// Records one row for each of `rows` consecutive workers.
     fn record(
         &self,
@@ -268,10 +213,9 @@ impl ReplayBuffer {
             .store_mask
             .map(|mask| arguments::flags(mask, rows, "store_mask"))
             .transpose()?;
-        let config = self.replay.config().priority.as_ref();
-        let priorities = config
-            .zip(step.priorities)
-            .map(|(config, priorities)| arguments::priorities(priorities, rows, config))
+        let priorities = step
+            .priorities
+            .map(|priorities| arguments::priorities(priorities, rows, self.priority_config()?))
             .transpose()?;
         let step = StepBatch {
             observations: &observations.iter().map(bytes).collect::<Vec<_>>(),
@@ -295,90 +239,152 @@ impl ReplayBuffer {
     }
 }
 
-/// Every class takes the same arguments, and sequences their length on top.
-macro_rules! replay_class {
-    (
-        [$($class:ident)*] $this:ident, prioritized: $prioritized:literal $(, $sequence_length:ident)?;
-        $($methods:tt)*
-    ) => {
-        #[pymethods]
-        impl $this {
-            #[new]
-            #[pyo3(signature = (
-                capacity,
-                observation_space,
-                action_shape,
-                *,
-                $($sequence_length,)?
-                observation_dtypes = None,
-                action_dtype = "float32",
-                worker_size = 1,
-                num_shards = None,
-                n_step = 1,
-                gamma = 0.99,
-                alpha = 0.6,
-                eps = 1e-6,
-                compress_observations = false,
-                n_frames = 4,
-                is_weight_mode = "global_min",
-                storage_mode = "linked_ring",
-                reuse_pool = true,
-                seed = 0,
-            ))]
-            #[allow(clippy::too_many_arguments)]
-            fn new(
-                py: Python<'_>,
-                capacity: i64,
-                observation_space: &Bound<'_, PyDict>,
-                action_shape: Vec<usize>,
-                $($sequence_length: i64,)?
-                observation_dtypes: Option<HashMap<String, String>>,
-                action_dtype: &str,
-                worker_size: i64,
-                num_shards: Option<i64>,
-                n_step: i64,
-                gamma: f64,
-                alpha: f64,
-                eps: f64,
-                compress_observations: bool,
-                n_frames: i64,
-                is_weight_mode: &str,
-                storage_mode: &str,
-                reuse_pool: bool,
-                seed: i128,
-            ) -> PyResult<PyClassInitializer<Self>> {
-                let options = Options {
-                    capacity,
-                    observation_space,
-                    action_shape,
-                    observation_dtypes,
-                    action_dtype,
-                    worker_size,
-                    num_shards,
-                    n_step,
-                    gamma,
-                    alpha,
-                    eps,
-                    compress_observations,
-                    n_frames,
-                    is_weight_mode,
-                    storage_mode,
-                    reuse_pool,
-                    seed,
-                    sequence_length: [$($sequence_length)?].first().copied(),
-                    prioritized: $prioritized,
-                };
-                let base = ReplayBuffer::build(py, options)?;
-                Ok(PyClassInitializer::from(base)$(.add_subclass($class))*)
+#[pymethods]
+impl ReplayBuffer {
+    #[new]
+    #[pyo3(signature = (
+        capacity,
+        observation_space,
+        action_shape,
+        *,
+        observation_dtypes = None,
+        action_dtype = "float32",
+        worker_size = 1,
+        num_shards = None,
+        n_step = 1,
+        horizon = None,
+        gamma = 0.99,
+        alpha = None,
+        eps = None,
+        is_weight_mode = None,
+        compress_observations = false,
+        n_frames = 4,
+        storage_mode = "linked_ring",
+        reuse_pool = true,
+        pool_memory = "aligned",
+        allocator = None,
+        seed = 0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        capacity: i64,
+        observation_space: &Bound<'_, PyDict>,
+        action_shape: Vec<usize>,
+        observation_dtypes: Option<HashMap<String, String>>,
+        action_dtype: &str,
+        worker_size: i64,
+        num_shards: Option<i64>,
+        n_step: i64,
+        horizon: Option<i64>,
+        gamma: f64,
+        alpha: Option<f64>,
+        eps: Option<f64>,
+        is_weight_mode: Option<&str>,
+        compress_observations: bool,
+        n_frames: i64,
+        storage_mode: &str,
+        reuse_pool: bool,
+        pool_memory: &str,
+        allocator: Option<Py<PyAny>>,
+        seed: i128,
+    ) -> PyResult<Self> {
+        let frames = match u8::try_from(n_frames) {
+            Ok(frames @ 1..) => (compress_observations && frames > 1).then_some(frames),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "n_frames must be between 1 and 255, got {n_frames}"
+                )));
             }
-
-            $($methods)*
+        };
+        let mut dtypes = observation_dtypes.unwrap_or_default();
+        let (mut observation_keys, mut observations, mut specs) = (vec![], vec![], vec![]);
+        for (key, shape) in observation_space {
+            let name: String = key.extract()?;
+            let shape: Vec<usize> = shape.extract()?;
+            let default = if shape.len() >= 3 { "uint8" } else { "float32" };
+            let dtype = dtypes.remove(&name).unwrap_or_else(|| default.into());
+            let (column, dtype) = Column::new(py, &dtype, shape)?;
+            specs.push(observation_spec(&name, &column.shape, dtype, frames)?);
+            observation_keys.push(PyString::intern(py, &name).unbind());
+            observations.push(column);
         }
-    };
-}
+        if let Some(unknown) = dtypes.keys().next() {
+            return Err(PyValueError::new_err(format!(
+                "observation_dtypes names {unknown:?}, which is not in observation_space"
+            )));
+        }
+        let past_obs = specs.iter().map(ColumnSpec::stack_len).max().unwrap_or(1);
+        if frames.is_some() && past_obs == 1 {
+            return Err(PyValueError::new_err(
+                "compress_observations needs an image observation of shape (H, W, C * n_frames)",
+            ));
+        }
 
-replay_class! {
-    [] ReplayBuffer, prioritized: false;
+        let (action, action_dtype) = Column::new(py, action_dtype, action_shape)?;
+        let workers = count(worker_size, "worker_size")?;
+        let n_step = count(n_step, "n_step")?;
+        let storage_modes = [
+            ("linked_ring", StorageMode::LinkedRing),
+            ("explicit_next", StorageMode::ExplicitNext),
+        ];
+        let replay = Replay::new(ReplayConfig {
+            capacity: count(capacity, "capacity")?,
+            workers,
+            shards: match num_shards {
+                Some(shards) => count(shards, "num_shards")?,
+                None => workers.min(DEFAULT_SHARDS),
+            },
+            observations: specs,
+            action: ColumnSpec {
+                name: "action".into(),
+                shape: action.shape.clone(),
+                dtype: action_dtype,
+                frame_stack: None,
+            },
+            n_step,
+            horizon: match horizon {
+                Some(horizon) => count(horizon, "horizon")?,
+                None => n_step,
+            },
+            gamma,
+            window: WindowSpec {
+                past_obs,
+                pad_past: PadPolicy::RepeatFirst,
+            },
+            storage_mode: choice("storage_mode", storage_mode, &storage_modes)?,
+            priority: priority_config(alpha, eps, is_weight_mode)?,
+            seed: u64::try_from(seed).map_err(|_| {
+                PyValueError::new_err(format!("seed must fit in 64 bits, unsigned; got {seed}"))
+            })?,
+        })
+        .map_err(|error| match error {
+            ConfigError::Invalid(reason) => PyValueError::new_err(reason),
+            ConfigError::OutOfMemory { .. } => PyMemoryError::new_err(error.to_string()),
+        })?;
+        Ok(Self {
+            replay,
+            observation_keys,
+            observations,
+            action,
+            pools: PoolCache::default(),
+            reuse_pool,
+            memory: batch_memory(py, pool_memory, allocator)?,
+        })
+    }
+
+    /// An allocator may refer to the buffer, as a bound method of its owner does.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match &self.memory {
+            BufferBackend::Custom(allocator) => visit.call(allocator),
+            BufferBackend::Aligned64 | BufferBackend::CudaPinned(_) => Ok(()),
+        }
+    }
+
+    #[getter]
+    fn prioritized(&self) -> bool {
+        self.replay.config().priority.is_some()
+    }
 
     fn __len__(&self) -> usize {
         self.replay.len()
@@ -406,76 +412,17 @@ replay_class! {
         priorities: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let step = Step {
-            obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask, priorities,
+            obs_t,
+            action,
+            reward,
+            nxtobs_t,
+            terminated,
+            truncated,
+            store_mask,
+            priorities,
         };
         self.record(py, 0, self.replay.config().workers, &step)
     }
-
-    #[pyo3(signature = (batch_size, beta = 0.4))]
-    fn sample<'py>(
-        &self,
-        py: Python<'py>,
-        batch_size: i64,
-        beta: f64,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let rows = count(batch_size, "batch_size")?;
-        if rows == 0 {
-            return Err(PyValueError::new_err("batch_size must be at least 1"));
-        }
-        if !(beta.is_finite() && beta >= 0.0) {
-            return Err(PyValueError::new_err(format!(
-                "beta must be finite and not negative, got {beta}"
-            )));
-        }
-        let mut batch = self.pool.take(py, rows)?;
-        let output = batch.as_rows();
-        let sampled = if rows >= DETACH_ROWS || self.replay.rebuilds_frames() {
-            py.detach(|| self.replay.sample(beta, output))
-        } else {
-            self.replay.sample(beta, output)
-        };
-        sampled.map_err(value_error)?;
-        batch.into_dict(py, &self.observation_keys)
-    }
-}
-
-replay_class! {
-    [PrioritizedReplayBuffer] PrioritizedReplayBuffer, prioritized: true;
-
-    fn update_priorities(
-        slf: &Bound<'_, Self>,
-        indexes: &Bound<'_, PyAny>,
-        priorities: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        let replay = &slf.as_super().get().replay;
-        let config = replay.config().priority.as_ref();
-        let indexes = arguments::indexes(indexes)?;
-        let priorities = arguments::priorities(
-            priorities,
-            indexes.len(),
-            config.expect("this class is prioritized"),
-        )?;
-        let updated = if indexes.len() >= DETACH_ROWS {
-            slf.py().detach(|| replay.update_priorities(&indexes, &priorities))
-        } else {
-            replay.update_priorities(&indexes, &priorities)
-        };
-        updated.map_err(|error| PyIndexError::new_err(error.to_string()))
-    }
-}
-
-replay_class! {
-    [SequenceReplayBuffer] SequenceReplayBuffer, prioritized: false, sequence_length;
-}
-
-replay_class! {
-    [PrioritizedReplayBuffer PrioritizedSequenceReplayBuffer] PrioritizedSequenceReplayBuffer,
-    prioritized: true, sequence_length;
-}
-
-replay_class! {
-    [PrioritizedReplayBuffer ConcurrentPrioritizedReplayBuffer] ConcurrentPrioritizedReplayBuffer,
-    prioritized: true;
 
     #[pyo3(
         signature = (
@@ -487,7 +434,8 @@ replay_class! {
     )]
     #[allow(clippy::too_many_arguments)]
     fn add_worker(
-        slf: &Bound<'_, Self>,
+        &self,
+        py: Python<'_>,
         worker_id: i64,
         obs_t: &Bound<'_, PyAny>,
         action: &Bound<'_, PyAny>,
@@ -498,16 +446,166 @@ replay_class! {
         store_mask: Option<&Bound<'_, PyAny>>,
         priorities: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let base = slf.as_super().as_super().get();
-        let workers = base.replay.config().workers;
-        let Some(worker) = usize::try_from(worker_id).ok().filter(|&worker| worker < workers) else {
+        let workers = self.replay.config().workers;
+        let Some(worker) = usize::try_from(worker_id)
+            .ok()
+            .filter(|&worker| worker < workers)
+        else {
             return Err(PyIndexError::new_err(format!(
                 "worker_id {worker_id} is out of range for {workers} workers"
             )));
         };
         let step = Step {
-            obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask, priorities,
+            obs_t,
+            action,
+            reward,
+            nxtobs_t,
+            terminated,
+            truncated,
+            store_mask,
+            priorities,
         };
-        base.record(slf.py(), worker, 1, &step)
+        self.record(py, worker, 1, &step)
+    }
+
+    #[pyo3(signature = (batch_size, beta = 0.4, *, uniform = false))]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        batch_size: i64,
+        beta: f64,
+        uniform: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.draw_pooled(py, &Request::new(batch_size, None, beta, uniform)?)
+    }
+
+    #[pyo3(signature = (batch_size, length, beta = 0.4, *, uniform = false))]
+    fn sample_sequences<'py>(
+        &self,
+        py: Python<'py>,
+        batch_size: i64,
+        length: i64,
+        beta: f64,
+        uniform: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.draw_pooled(py, &Request::new(batch_size, Some(length), beta, uniform)?)
+    }
+
+    fn update_priorities(
+        &self,
+        py: Python<'_>,
+        indexes: &Bound<'_, PyAny>,
+        priorities: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let config = self.priority_config()?;
+        let indexes = arguments::indexes(indexes)?;
+        let priorities = arguments::priorities(priorities, indexes.len(), config)?;
+        let updated = if indexes.len() >= DETACH_ROWS {
+            py.detach(|| self.replay.update_priorities(&indexes, &priorities))
+        } else {
+            self.replay.update_priorities(&indexes, &priorities)
+        };
+        updated.map_err(|error| PyIndexError::new_err(error.to_string()))
+    }
+
+    #[pyo3(signature = (
+        batch_size,
+        *,
+        sequence_length = None,
+        beta = 0.4,
+        uniform = false,
+        depth = 2,
+        transform = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn prefetch(
+        slf: &Bound<'_, Self>,
+        batch_size: i64,
+        sequence_length: Option<i64>,
+        beta: f64,
+        uniform: bool,
+        depth: i64,
+        transform: Option<Py<PyAny>>,
+    ) -> PyResult<Prefetcher> {
+        let (py, buffer) = (slf.py(), slf.get());
+        let request = Request::new(batch_size, sequence_length, beta, uniform)?;
+        let depth = match count(depth, "depth")? {
+            0 => return Err(PyValueError::new_err("depth must be at least 1")),
+            depth => depth,
+        };
+        check_callable(py, "transform", transform.as_ref())?;
+        let job = Job {
+            buffer: slf.clone().unbind(),
+            // On top of the batches drawn ahead, a loop holds the one it works on, and for a
+            // moment the one before.
+            pool: buffer.new_pool(py, buffer.kind(&request), depth.saturating_add(2)),
+            request,
+            transform,
+        };
+        Prefetcher::start(py, job, depth)
+    }
+}
+
+fn check_callable(py: Python<'_>, name: &str, value: Option<&Py<PyAny>>) -> PyResult<()> {
+    match value {
+        Some(value) if !value.bind(py).is_callable() => Err(PyTypeError::new_err(format!(
+            "{name} must be callable, got {}",
+            value.bind(py).get_type().name()?
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Priorities exist exactly when there is an `alpha`; options that would have no effect without
+/// one are mistakes.
+fn priority_config(
+    alpha: Option<f64>,
+    eps: Option<f64>,
+    is_weight_mode: Option<&str>,
+) -> PyResult<Option<PriorityConfig>> {
+    let Some(alpha) = alpha else {
+        let given = [
+            ("eps", eps.is_some()),
+            ("is_weight_mode", is_weight_mode.is_some()),
+        ];
+        return match given.iter().find(|(_, given)| *given) {
+            Some((name, _)) => Err(PyValueError::new_err(format!(
+                "{name} needs alpha: a buffer without alpha samples uniformly"
+            ))),
+            None => Ok(None),
+        };
+    };
+    let modes = [
+        ("global_min", WeightMode::GlobalMin),
+        ("batch_max", WeightMode::BatchMax),
+    ];
+    Ok(Some(PriorityConfig {
+        alpha,
+        eps: eps.unwrap_or(1e-6),
+        weight_mode: match is_weight_mode {
+            Some(mode) => choice("is_weight_mode", mode, &modes)?,
+            None => WeightMode::GlobalMin,
+        },
+    }))
+}
+
+fn batch_memory(
+    py: Python<'_>,
+    pool_memory: &str,
+    allocator: Option<Py<PyAny>>,
+) -> PyResult<BufferBackend> {
+    let pinned = choice(
+        "pool_memory",
+        pool_memory,
+        &[("aligned", false), ("pinned", true)],
+    )?;
+    check_callable(py, "allocator", allocator.as_ref())?;
+    match (allocator, pinned) {
+        (Some(_), true) => Err(PyValueError::new_err(
+            "allocator and pool_memory='pinned' exclude each other",
+        )),
+        (Some(allocator), false) => Ok(BufferBackend::Custom(allocator)),
+        (None, true) => Cuda::load(py).map(BufferBackend::CudaPinned),
+        (None, false) => Ok(BufferBackend::Aligned64),
     }
 }

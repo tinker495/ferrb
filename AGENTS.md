@@ -59,7 +59,7 @@ Look for the defect in the implementation first. Do not add defensive code whose
 - Prefer deep modules: narrow interfaces over substantial implementations. Judge a change by how much a maintainer must know to work with the result, not by its number of lines.
 - When a change reveals a structural problem, propose the structural fix, even if it reaches beyond the diff.
 - Reject speculative generality: interfaces without a second use, options nobody sets, wrappers that only delegate.
-- Reject unrequested implementations of the [non-goals](docs/architecture.md#non-goals-for-v01). Keep the interfaces listed there intact.
+- Reject unrequested implementations of the [non-goals](docs/architecture.md#non-goals). Keep the interfaces listed there intact.
 - Leave formatting and lint to CI.
 
 ## Documentation

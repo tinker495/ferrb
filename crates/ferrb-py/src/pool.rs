@@ -5,6 +5,7 @@
 //! the pool still holds it: views, buffers and zero-copy consumers such as JAX all hold one.
 
 use std::slice;
+use std::sync::Arc;
 
 use ferrb_core::replay::{BatchRows, PriorityRows};
 use ferrb_core::window::{self, WindowRows};
@@ -12,30 +13,73 @@ use numpy::npyffi::flags::NPY_ARRAY_CARRAY;
 use numpy::prelude::*;
 use numpy::{Element, PyArrayDescr, PyArrayDyn, PyUntypedArray, dtype};
 use parking_lot::Mutex;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyTuple};
+use pyo3::types::{PyDict, PyString};
 use pyo3::{ffi, intern};
 
 use crate::arguments::Column;
+use crate::memory::BufferBackend;
 
-/// Arrays kept per output. A loop that rebinds its batch alternates between two of them; the
-/// others are for consumers that hold on to a batch for a while.
-const KEPT: usize = 4;
+/// Arrays that `sample` keeps per output. A loop that rebinds its batch alternates between two of
+/// them; the others are for consumers that hold on to a batch for a while.
+pub(crate) const KEPT: usize = 4;
+/// Kinds of batches whose arrays are kept at the same time.
+const KINDS: usize = 8;
+
+/// What decides which arrays a batch consists of, apart from its number of rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchKind {
+    /// `Some` is for sequences of that many transitions.
+    pub(crate) length: Option<usize>,
+    /// Drawn by priority, and thus with weights and indexes.
+    pub(crate) weighted: bool,
+}
+
+/// The pools of the kinds of batches drawn last. Bounded, as the length of sequences is up to
+/// each call and pinned memory is scarce.
+#[derive(Default)]
+pub(crate) struct PoolCache(Mutex<Vec<(BatchKind, Arc<BatchPool>)>>);
+
+impl PoolCache {
+    /// The pool for `kind`, made by `make` unless it is among the last ones used.
+    pub(crate) fn get(&self, kind: BatchKind, make: impl FnOnce() -> BatchPool) -> Arc<BatchPool> {
+        {
+            let mut pools = self.0.lock();
+            if let Some(at) = pools.iter().position(|(cached, _)| *cached == kind) {
+                pools[at..].rotate_left(1);
+                return pools[pools.len() - 1].1.clone();
+            }
+        }
+        let pool = Arc::new(make());
+        let mut pools = self.0.lock();
+        let evicted = (pools.len() >= KINDS).then(|| pools.remove(0));
+        pools.push((kind, pool.clone()));
+        // As in `ArrayPool::take`, dropping arrays may run Python code.
+        drop(pools);
+        drop(evicted);
+        pool
+    }
+}
 
 struct ArrayPool {
     dtype: Py<PyArrayDescr>,
     /// Shape of an array without its leading batch axis.
     row_shape: Vec<usize>,
-    /// `None` allocates every array anew.
-    kept: Option<Mutex<Vec<Py<PyUntypedArray>>>>,
+    /// How many arrays to keep. With 0, every array is allocated anew.
+    slots: usize,
+    kept: Mutex<Vec<Py<PyUntypedArray>>>,
 }
 
 impl ArrayPool {
-    fn take<'py>(&self, py: Python<'py>, rows: usize) -> PyResult<OutputArray<'py>> {
-        let Some(kept) = &self.kept else {
-            return self.allocate(py, rows).map(OutputArray);
-        };
-        let free = kept
+    fn take<'py>(
+        &self,
+        py: Python<'py>,
+        rows: usize,
+        backend: &BufferBackend,
+    ) -> PyResult<OutputArray<'py>> {
+        let free = self
+            .kept
             .lock()
             .iter()
             .map(|array| array.bind(py))
@@ -44,22 +88,18 @@ impl ArrayPool {
         if let Some(array) = free {
             return Ok(OutputArray(array));
         }
-        let array = self.allocate(py, rows)?;
-        let mut kept = kept.lock();
-        let evicted = (kept.len() >= KEPT).then(|| kept.remove(0));
-        kept.push(array.clone().unbind());
-        // Weak references to the evicted array may run Python code, which may sample again.
-        drop(kept);
-        drop(evicted);
+        // No lock is held here: an allocator is Python code, which may sample again.
+        let shape = [&[rows], self.row_shape.as_slice()].concat();
+        let array = backend.allocate(py, self.dtype.bind(py), &shape)?;
+        if self.slots > 0 {
+            let mut kept = self.kept.lock();
+            let evicted = (kept.len() >= self.slots).then(|| kept.remove(0));
+            kept.push(array.clone().unbind());
+            // So may weak references to the evicted array.
+            drop(kept);
+            drop(evicted);
+        }
         Ok(OutputArray(array))
-    }
-
-    fn allocate<'py>(&self, py: Python<'py>, rows: usize) -> PyResult<Bound<'py, PyUntypedArray>> {
-        let shape = PyTuple::new(py, [&[rows], self.row_shape.as_slice()].concat())?;
-        let array = py
-            .import(intern!(py, "numpy"))?
-            .call_method1(intern!(py, "zeros"), (shape, &self.dtype))?;
-        Ok(array.cast_into()?)
     }
 
     /// Whether only the pool refers to `array`, it has the requested size, and its last holder
@@ -86,8 +126,9 @@ struct OutputArray<'py>(Bound<'py, PyUntypedArray>);
 impl OutputArray<'_> {
     fn bytes(&mut self) -> &mut [u8] {
         let len = self.0.len() * self.0.dtype().itemsize();
-        // SAFETY: Pools hand out C-contiguous arrays that were allocated zeroed and that nobody
-        // else refers to, and `self` stays mutably borrowed.
+        // SAFETY: Backends allocate C-contiguous, initialized arrays. Nobody else refers to this
+        // one, `BatchPool::take` has checked that it shares no memory with the other arrays of its
+        // batch, and `self` stays mutably borrowed.
         unsafe { slice::from_raw_parts_mut((*self.0.as_array_ptr()).fields.data.cast(), len) }
     }
 
@@ -110,6 +151,28 @@ struct Outputs<T> {
     priority: Option<Priority<T>>,
 }
 
+impl<T> Outputs<T> {
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        let (nxtobses, outcome) = match &self.outcome {
+            Outcome::Transition {
+                nxtobses,
+                terminateds,
+            } => (nxtobses.as_slice(), [Some(terminateds), None]),
+            Outcome::Sequence {
+                terminateds,
+                filled,
+            } => (&[][..], [Some(terminateds), Some(filled)]),
+        };
+        let priority = self.priority.iter();
+        self.obses
+            .iter()
+            .chain(nxtobses)
+            .chain([&self.actions, &self.rewards])
+            .chain(outcome.into_iter().flatten())
+            .chain(priority.flat_map(|priority| [&priority.weights, &priority.indexes]))
+    }
+}
+
 enum Outcome<T> {
     Transition { nxtobses: Vec<T>, terminateds: T },
     Sequence { terminateds: T, filled: T },
@@ -123,26 +186,26 @@ struct Priority<T> {
 pub(crate) struct BatchPool(Outputs<ArrayPool>);
 
 impl BatchPool {
-    /// `sequence_length` selects sequences of that many transitions.
+    /// Keeps up to `slots` arrays per output.
     pub(crate) fn new(
         py: Python<'_>,
         observations: &[Column],
         action: &Column,
-        sequence_length: Option<usize>,
-        prioritized: bool,
-        reuse: bool,
+        kind: BatchKind,
+        slots: usize,
     ) -> Self {
         let pool = |dtype: &Bound<'_, PyArrayDescr>, axes: &[usize], shape: &[usize]| ArrayPool {
             dtype: dtype.clone().unbind(),
             row_shape: [axes, shape].concat(),
-            kept: reuse.then(Mutex::default),
+            slots,
+            kept: Mutex::default(),
         };
         let column =
             |axes: &[usize], column: &Column| pool(column.dtype.bind(py), axes, &column.shape);
         let stacked = |axes: &[usize]| observations.iter().map(|c| column(axes, c)).collect();
         let single = dtype::<f32>(py);
         let boolean = dtype::<bool>(py);
-        let (obses, actions, rewards, outcome) = match sequence_length {
+        let (obses, actions, rewards, outcome) = match kind.length {
             None => (
                 stacked(&[]),
                 column(&[], action),
@@ -162,7 +225,7 @@ impl BatchPool {
                 },
             ),
         };
-        let priority = prioritized.then(|| Priority {
+        let priority = kind.weighted.then(|| Priority {
             weights: pool(&single, &[], &[]),
             indexes: pool(&dtype::<u64>(py), &[], &[]),
         });
@@ -175,8 +238,13 @@ impl BatchPool {
         })
     }
 
-    pub(crate) fn take<'py>(&self, py: Python<'py>, rows: usize) -> PyResult<Batch<'py>> {
-        let take = |pool: &ArrayPool| pool.take(py, rows);
+    pub(crate) fn take<'py>(
+        &self,
+        py: Python<'py>,
+        rows: usize,
+        backend: &BufferBackend,
+    ) -> PyResult<Batch<'py>> {
+        let take = |pool: &ArrayPool| pool.take(py, rows, backend);
         let take_all = |pools: &[ArrayPool]| pools.iter().map(take).collect::<PyResult<_>>();
         let Outputs {
             obses,
@@ -185,7 +253,7 @@ impl BatchPool {
             outcome,
             priority,
         } = &self.0;
-        Ok(Batch {
+        let batch = Batch {
             rows,
             arrays: Outputs {
                 obses: take_all(obses)?,
@@ -215,7 +283,11 @@ impl BatchPool {
                     None => None,
                 },
             },
-        })
+        };
+        if matches!(backend, BufferBackend::Custom(_)) {
+            batch.check_disjoint()?;
+        }
+        Ok(batch)
     }
 }
 
@@ -225,6 +297,26 @@ pub(crate) struct Batch<'py> {
 }
 
 impl<'py> Batch<'py> {
+    /// Fails if an allocator gave out the same memory twice.
+    fn check_disjoint(&self) -> PyResult<()> {
+        let mut spans: Vec<_> = self
+            .arrays
+            .iter()
+            .map(|OutputArray(array)| {
+                // SAFETY: `array` is a live object.
+                let start = unsafe { (*array.as_array_ptr()).fields.data }.addr();
+                (start, start + array.len() * array.dtype().itemsize())
+            })
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+            return Err(PyValueError::new_err(
+                "allocator returned memory that another array of the same batch uses",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn as_rows(&mut self) -> BatchRows<'_> {
         let Outputs {
             obses,
@@ -251,6 +343,7 @@ impl<'py> Batch<'py> {
                         terminateds,
                         filled,
                     } => window::Outcome::Sequence {
+                        length: filled.0.shape()[1],
                         terminateds: terminateds.elements(),
                         filled: filled.elements(),
                     },

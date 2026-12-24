@@ -2,15 +2,15 @@
 
 This document describes how `ferrb` stores, samples and hands out data, and which properties every change must preserve. For installation and usage, see the [README](../README.md); for engineering rules, see [AGENTS.md](../AGENTS.md).
 
-The original specification survives in Korean as [docs/ko/SPEC.md](ko/SPEC.md). Comments in tests and benchmarks that cite a "SPEC" section use its numbering: section 4 is the [Python contract](#python-boundary), and section 6.2 holds the [performance gates](#performance-gates). Where the two documents differ, this one applies.
+The original specification survives in Korean as [docs/ko/SPEC.md](ko/SPEC.md), with the changes of v0.2 in its section 8. Comments in tests and benchmarks that cite a "SPEC" section use its numbering: section 4 is the [Python contract](#python-boundary), and section 6.2 holds the [performance gates](#performance-gates). Where the two documents differ, this one applies.
 
 ## Layers
 
 | Layer | Owns | Must not know |
 | --- | --- | --- |
 | `python/ferrb` | Exports and type stubs | – |
-| `crates/ferrb-py` | Argument checks, NumPy arrays, the GIL, `BatchPool` | How data is stored |
-| `crates/ferrb-core` | Rings, n-step returns, trees, shards, sampling | Python, PyO3, NumPy |
+| `crates/ferrb-py` | Argument checks, NumPy arrays, the GIL, batch memory, `BatchPool`, `Prefetcher` | How data is stored |
+| `crates/ferrb-core` | Rings, n-step returns, trees, shards, sampling | Python, PyO3, NumPy, CUDA |
 
 The core reads and writes plain byte slices and is `#![forbid(unsafe_code)]`. Its tests and benchmarks run without Python.
 
@@ -25,6 +25,14 @@ The core reads and writes plain byte slices and is `#![forbid(unsafe_code)]`. It
 | `replay` | The buffer itself: configuration, `add`, `sample`, `update_priorities` |
 | `rng` | Seeded `Xoshiro256++` streams |
 
+| Binding module | Contents |
+| --- | --- |
+| `arguments` | Checks and conversion of arguments |
+| `bindings` | `ReplayBuffer`, and when to release the GIL |
+| `memory` | Aligned, CUDA-pinned and custom allocations as NumPy arrays |
+| `pool` | `BatchPool`: reuse of batch arrays |
+| `prefetch` | `Prefetcher`: drawing batches in a background thread |
+
 ## Core data model
 
 ### Columns
@@ -33,6 +41,8 @@ Each observation key and the action form a column of fixed-size rows behind the 
 
 - `linked_ring`, the default, stores each observation once. The next observation is the following slot, the worker's newest observation (the *worker tip*), or a separate boundary row kept for an episode end.
 - `explicit_next` also stores the next observation of every slot, for data whose steps do not follow each other. It cannot be combined with frame stack compression.
+
+The reward of every single step has a column of its own. It takes 4 MB per million steps and lets sequences return raw rewards from a buffer whose transitions span several steps.
 
 ### Slots
 
@@ -50,6 +60,17 @@ Every slot has 32 bytes of metadata, checked at compile time:
 | `flags: u8` | Ready, terminated, truncated |
 
 n-step results are computed once, when the window completes, so sampling only reads them.
+
+### One buffer, two kinds of batches
+
+Storage does not depend on what is sampled, so a single `ReplayBuffer` serves every use. Each call decides what it draws:
+
+- `sample` returns transitions with the cached n-step results.
+- `sample_sequences` returns `length` consecutive steps with the reward of each. The length may differ from call to call.
+
+Both draw from the same ready slots, in proportion to the priorities if the buffer has any. `uniform=True` ignores them for one batch and thus returns neither weights nor indexes. `beta=0.0` is something else: it draws by priority and sets every weight to 1.
+
+`alpha=None`, the default, builds no trees. Arguments that only make sense with priorities are then rejected.
 
 ### Priority trees
 
@@ -89,7 +110,8 @@ Worker `w` owns `capacity // worker_size` consecutive slots. No n-step window, f
 
 ### 4. Only complete windows can be sampled
 
-- A slot becomes ready once `max(n_step, K)` steps from it are known, or its episode ends earlier. An episode end completes all waiting windows.
+- A slot becomes ready once `horizon` steps from it are known, or its episode ends earlier. An episode end completes all waiting windows. `horizon` is at least `n_step`, its default, so every n-step return is final.
+- A sequence longer than `horizon` can run past the newest step of its worker. `filled` is `False` from there on, just as after an episode end, and the remaining entries repeat the last step. With `horizon` set to the sequence length, only episode ends cut sequences.
 - A step whose observation differs from the worker tip reveals a reset that was never announced. The running episode is then treated as truncated at the worker tip.
 - Overwriting a slot retires it, along with every later slot whose frame stack reaches back to it. The work is bounded by the stack length, not by the capacity.
 
@@ -113,12 +135,13 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 ### GIL
 
 - `add` and `update_priorities` release the GIL from 64 rows on. For less, handing it over costs more than the work.
-- `sample` releases it from 64 rows on, and for any batch that rebuilds frame stacks.
+- `sample` and `sample_sequences` release it from 64 rows on, and for any batch that rebuilds frame stacks.
+- `Prefetcher` releases it whenever it waits, in its own thread and in the caller's.
 - No call acquires or releases the GIL while it holds a shard lock, so the two cannot deadlock.
 
 ### Parallel gathering
 
-`sample` uses `rayon` when both conditions hold:
+Sampling uses `rayon` when both conditions hold:
 
 - the batch has at least 512 rows, or it rebuilds frame stacks;
 - its observations fill at least two tasks of 1 MiB each. Copying less takes no longer than waking a thread.
@@ -126,6 +149,34 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 ### `BatchPool`
 
 Filling the pages of a fresh batch costs more than computing it, so `BatchPool` keeps up to four arrays per output and writes over one whose `Py_REFCNT` is 1. Any view, buffer or zero-copy consumer such as JAX holds a reference and thereby protects its array. `reuse_pool=False` allocates every batch anew.
+
+A buffer keeps separate arrays for every kind of batch, that is for each combination of batch size, sequence length and presence of weights. It remembers the eight kinds used last and drops the arrays of older ones.
+
+### Batch memory
+
+Every array starts on a 64-byte boundary, unless a custom allocator decides otherwise. JAX uses such arrays on the CPU without a copy.
+
+| Option | Memory | Without CUDA |
+| --- | --- | --- |
+| `pool_memory="aligned"`, the default | Ordinary heap | Works |
+| `pool_memory="pinned"` | `cudaHostAlloc`, which CUDA devices read directly | `RuntimeError` from the constructor |
+| `allocator=...` | Whatever the function returns, checked for shape, dtype, layout, writability and overlap | Up to the function |
+
+- **CUDA is found at run time.** `memory` opens `libcudart` with `dlopen`, first a copy the process has loaded, then the one of the system or of the `nvidia` wheels. The extension module does not link it, so one wheel serves machines with and without a GPU.
+- **There is no fallback.** If the library is missing or refuses to pin memory, the call raises.
+- **A capsule owns every block** and frees it with the last array that refers to it. It is the `base` of the pool's array. A NumPy array in its place would be skipped by views of the batch, which would then no longer show up in the reference count.
+
+The reference count only protects a batch from consumers that hold a reference. JAX does until its transfer is complete. PyTorch does not for `non_blocking=True` copies from memory it did not pin itself, so the caller must keep the batch until the copy is done.
+
+### `Prefetcher`
+
+`prefetch` starts a thread that draws batches, passes them through `transform` and queues the results. Moving batches to a device there overlaps sampling and transfer with the learner's computation.
+
+- **Bound:** at most `depth` batches are drawn ahead, the one in progress included. The thread waits for room *before* it draws, so batches and priorities are no staler than that.
+- **Memory:** the thread has a pool of its own with `depth + 2` arrays per output. They cover the batches drawn ahead, the one in use, and the one before it, which most loops still refer to when they ask for the next.
+- **Errors** from drawing or from `transform` are raised in the consumer, after the batches drawn before them. The iterator then ends.
+- **Shutdown:** `close`, leaving the `with` block and interpreter exit stop the thread and wait for it. Garbage collection only signals it.
+- **Determinism:** the thread draws in between the calls of others. A run with the same seed therefore repeats exactly only if nothing else uses the buffer meanwhile.
 
 ## Performance gates
 
@@ -141,7 +192,7 @@ Filling the pages of a fresh batch costs more than computing it, so `BatchPool` 
 
 The `add` limits hold for uniform buffers and for PER with 3-step returns. The [README](../README.md#benchmarks) lists measured results and their conditions.
 
-## Non-goals for v0.1
+## Non-goals
 
 The following are possible later work. None of it is implemented, and pull requests should not add it ahead of an agreed design. The existing interfaces only leave room for it:
 
@@ -152,4 +203,4 @@ The following are possible later work. None of it is implemented, and pull reque
 | `SlotMeta.birth_step` | Staleness-aware sampling and eviction |
 | `ShardRouter` | Mixed offline and online data, stratified or fresh-anchored sampling |
 
-DLPack output, pinned host memory, background prefetching, hindsight relabeling, lazy video decoding and rate limiting are out of scope as well.
+DLPack output, hindsight relabeling, lazy video decoding and rate limiting are out of scope as well.
