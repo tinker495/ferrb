@@ -31,7 +31,10 @@ fn learn(replay: &Replay, running: &AtomicUsize) -> usize {
     let mut batches = 0;
     while running.load(Ordering::Acquire) > 0 || batches < 10 {
         let batch = &mut buffers[batches % 2];
-        if replay.sample(0.4, batch.batch_rows(prioritized)).is_err() {
+        if replay
+            .sample(0.4, false, batch.batch_rows(prioritized))
+            .is_err()
+        {
             continue;
         }
         for row in 0..batch.rows {

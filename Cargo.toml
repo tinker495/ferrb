@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ferrb-core", "crates/ferrb-py"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.93"
 repository = "https://github.com/tinker495/ferrb"
@@ -13,6 +13,7 @@ readme = "README.md"
 [workspace.dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 ferrb-core = { path = "crates/ferrb-core" }
+libc = "0.2"
 numpy = "0.30"
 parking_lot = "0.12"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }

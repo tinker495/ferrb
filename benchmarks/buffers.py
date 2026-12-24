@@ -148,11 +148,12 @@ class CpprbBuffer:
 def make_buffer(library: Library, layout: Layout) -> Buffer:
     if library == "cpprb":
         return CpprbBuffer(layout)
-    return (ferrb.PrioritizedReplayBuffer if layout.prioritized else ferrb.ReplayBuffer)(
+    return ferrb.ReplayBuffer(
         layout.capacity,
         {OBSERVATION: layout.observation_shape},
         layout.action_shape,
         worker_size=layout.workers,
         n_step=N_STEP if layout.prioritized else 1,
+        alpha=0.6 if layout.prioritized else None,
         compress_observations=layout.compress,
     )

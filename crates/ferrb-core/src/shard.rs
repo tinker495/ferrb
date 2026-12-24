@@ -89,26 +89,22 @@ impl ShardState {
         (self.rings.meta(slot).abs_step / self.rings.config.worker_capacity as u64) as u16
     }
 
-    /// Draws a ready slot: from stratum `stratum` out of `strata` equal parts of the priority
-    /// mass, or uniformly when the shard has no priorities. The summary that promised something
-    /// to sample may be outdated by now, but a ring never runs dry once it had a ready slot.
+    /// Draws a ready slot from stratum `stratum` out of `strata` equal parts of the priority mass.
+    /// The summary that promised something to sample may be outdated by now, but a ring never runs
+    /// dry once it had a ready slot.
     pub fn draw(&self, stratum: usize, strata: usize, rng: &mut StreamRng) -> Draw {
-        let (slot, priority) = match &self.trees {
-            Some(trees) => {
-                let position = (stratum as f64 + rng.unit()) / strata as f64 * trees.sum.root();
-                let slot = trees.sum.sample_prefix(position);
-                (slot, trees.sum.get(slot))
-            }
-            None => (self.draw_uniformly(rng), 1.0),
-        };
+        let trees = self.trees.as_ref().expect("a uniform shard has no strata");
+        let position = (stratum as f64 + rng.unit()) / strata as f64 * trees.sum.root();
+        let slot = trees.sum.sample_prefix(position);
         Draw {
             slot: slot as u32,
             generation: self.generation(slot),
-            priority,
+            priority: trees.sum.get(slot),
         }
     }
 
-    fn draw_uniformly(&self, rng: &mut StreamRng) -> usize {
+    /// Draws a ready slot, each equally likely whatever its priority.
+    pub fn draw_uniformly(&self, rng: &mut StreamRng) -> u32 {
         debug_assert!(self.rings.ready_count() > 0);
         let steps = |worker| self.rings.candidate_steps(worker);
         let workers = 0..self.rings.config.workers;
@@ -120,7 +116,7 @@ impl ShardState {
                 if position < end - start {
                     let slot = self.rings.slot(worker, start + position);
                     if self.rings.is_ready(slot) {
-                        return slot;
+                        return slot as u32;
                     }
                     // One of the few candidates that cannot be sampled: draw again.
                     break;

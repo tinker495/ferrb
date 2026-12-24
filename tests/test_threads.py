@@ -68,7 +68,7 @@ def check(batch: dict[str, np.ndarray], n_step: int) -> None:
 
 @pytest.mark.parametrize("batch_size", [32, 256])
 def test_actors_and_learners_share_a_buffer(batch_size: int) -> None:
-    buffer = ferrb.ConcurrentPrioritizedReplayBuffer(
+    buffer = ferrb.ReplayBuffer(
         WORKERS * 32,
         {"unified_obs": (WIDTH,)},
         (2,),
@@ -76,6 +76,7 @@ def test_actors_and_learners_share_a_buffer(batch_size: int) -> None:
         num_shards=3,
         n_step=3,
         gamma=1.0,
+        alpha=0.6,
     )
     finished = itertools.count(1)
     actors_done = threading.Event()

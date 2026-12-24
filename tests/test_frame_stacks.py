@@ -125,7 +125,7 @@ def rollout(buffer: ferrb.ReplayBuffer, workers: list[Worker], steps: int) -> It
 @pytest.mark.parametrize("compress", [True, False])
 def test_atari_stacks_are_bit_identical(compress: bool) -> None:
     capacity = 40  # per worker, wrapping around several times
-    buffer = ferrb.PrioritizedReplayBuffer(
+    buffer = ferrb.ReplayBuffer(
         WORKERS * capacity,
         SPACE,
         (2,),
@@ -133,6 +133,7 @@ def test_atari_stacks_are_bit_identical(compress: bool) -> None:
         worker_size=WORKERS,
         n_step=N_STEP,
         gamma=GAMMA,
+        alpha=0.6,
         compress_observations=compress,
     )
     workers = [Worker(seed) for seed in range(WORKERS)]
@@ -161,11 +162,11 @@ def test_atari_stacks_are_bit_identical(compress: bool) -> None:
 
 def test_compressed_sequences_are_bit_identical() -> None:
     length = 5
-    buffer = ferrb.SequenceReplayBuffer(
+    buffer = ferrb.ReplayBuffer(
         WORKERS * 40,
         SPACE,
         (2,),
-        sequence_length=length,
+        horizon=length,
         action_dtype="int64",
         worker_size=WORKERS,
         compress_observations=True,
@@ -174,7 +175,7 @@ def test_compressed_sequences_are_bit_identical() -> None:
     for _ in rollout(buffer, workers, 150):
         if not len(buffer):
             continue
-        batch = buffer.sample(4)
+        batch = buffer.sample_sequences(4, length)
         for row in range(4):
             w, first = batch["actions"][row, 0]
             steps = workers[w].history[first : first + length]

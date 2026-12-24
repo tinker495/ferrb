@@ -1,6 +1,6 @@
 """Batches are written over once dropped, and never before."""
 
-from typing import Any, TypeVar
+from typing import Any
 
 import jax
 import numpy as np
@@ -8,20 +8,26 @@ import pytest
 
 import ferrb
 
-Buffer = TypeVar("Buffer", bound=ferrb.PrioritizedReplayBuffer)
-CLASSES = [ferrb.PrioritizedReplayBuffer, ferrb.PrioritizedSequenceReplayBuffer]
+KINDS = ["transitions", "sequences"]
+LENGTH = 3
 
 
-def filled(cls: type[Buffer], **options: Any) -> Buffer:
-    if issubclass(cls, ferrb.PrioritizedSequenceReplayBuffer):
-        options["sequence_length"] = 3
-    buffer = cls(1000, {"unified_obs": (3,)}, (1,), **options)
+def filled(**options: Any) -> ferrb.ReplayBuffer:
+    buffer = ferrb.ReplayBuffer(
+        1000, {"unified_obs": (3,)}, (1,), alpha=0.6, horizon=LENGTH, **options
+    )
     rng = np.random.default_rng(0)
     rows = rng.normal(size=(501, 3)).astype(np.float32)
     for t in range(500):
         state, successor = {"unified_obs": rows[t]}, {"unified_obs": rows[t + 1]}
         buffer.add(state, t, t, successor, t % 50 == 49, priorities=1 + t % 7)
     return buffer
+
+
+def draw(buffer: ferrb.ReplayBuffer, kind: str, batch_size: int) -> dict[str, Any]:
+    if kind == "sequences":
+        return buffer.sample_sequences(batch_size, LENGTH)
+    return buffer.sample(batch_size)
 
 
 def arrays(batch: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -37,33 +43,31 @@ def copied(batch: dict[str, Any]) -> dict[str, np.ndarray]:
     return {key: array.copy() for key, array in arrays(batch).items()}
 
 
-@pytest.mark.parametrize("cls", CLASSES)
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("batch_size", [8, 512])
-def test_a_training_loop_settles_on_two_batches(
-    cls: type[ferrb.PrioritizedReplayBuffer], batch_size: int
-) -> None:
-    buffer = filled(cls)
+def test_a_training_loop_settles_on_two_batches(kind: str, batch_size: int) -> None:
+    buffer = filled()
     seen = []
     for _ in range(10):
-        batch = buffer.sample(batch_size)  # The previous batch lives until this assignment.
+        batch = draw(buffer, kind, batch_size)  # The previous batch lives until this assignment.
         seen.append(addresses(batch))
     assert not seen[0] & seen[1]
     assert seen[2:] == seen[:2] * 4
 
 
 def test_batch_sizes_do_not_mix() -> None:
-    buffer = filled(ferrb.PrioritizedReplayBuffer)
+    buffer = filled()
     small, large = addresses(buffer.sample(8)), addresses(buffer.sample(16))
     assert buffer.sample(8)["weights"].shape == (8,)
     assert addresses(buffer.sample(8)) == small and addresses(buffer.sample(16)) == large
 
 
-@pytest.mark.parametrize("cls", CLASSES)
-def test_contents_do_not_depend_on_reuse(cls: type[ferrb.PrioritizedReplayBuffer]) -> None:
-    pooled, fresh = filled(cls), filled(cls, reuse_pool=False)
+@pytest.mark.parametrize("kind", KINDS)
+def test_contents_do_not_depend_on_reuse(kind: str) -> None:
+    pooled, fresh = filled(), filled(reuse_pool=False)
     for batch_size in [32, 700, 32, 32, 700, 700] * 5:
-        batch = pooled.sample(batch_size)
-        np.testing.assert_equal(batch, fresh.sample(batch_size))
+        batch = draw(pooled, kind, batch_size)
+        np.testing.assert_equal(batch, draw(fresh, kind, batch_size))
         for array in arrays(batch).values():
             array.fill(1)  # A holder may do as it likes with its batch.
 
@@ -82,7 +86,7 @@ def test_contents_do_not_depend_on_reuse(cls: type[ferrb.PrioritizedReplayBuffer
     ],
 )
 def test_nothing_that_is_still_referenced_changes(hold: Any) -> None:
-    buffer = filled(ferrb.PrioritizedReplayBuffer)
+    buffer = filled()
     held = []
     for _ in range(12):
         batch = arrays(buffer.sample(64))
@@ -96,7 +100,7 @@ def test_nothing_that_is_still_referenced_changes(hold: Any) -> None:
 
 
 def test_arrays_changed_in_place_do_not_come_back() -> None:
-    buffer = filled(ferrb.PrioritizedReplayBuffer)
+    buffer = filled()
     changes: list[Any] = [
         lambda array: setattr(array, "shape", (1, *array.shape)),
         lambda array: array.setflags(write=False),
@@ -115,9 +119,9 @@ def test_arrays_changed_in_place_do_not_come_back() -> None:
 
 
 def test_invalid_flags_left_behind_are_overwritten() -> None:
-    buffer = filled(ferrb.PrioritizedSequenceReplayBuffer)
+    buffer = filled()
     for _ in range(4):
-        batch = buffer.sample(32)
+        batch = buffer.sample_sequences(32, LENGTH)
         for key in ("filled", "terminateds"):
             raw = batch[key].view(np.uint8)
             assert raw.max() <= 1
@@ -125,14 +129,14 @@ def test_invalid_flags_left_behind_are_overwritten() -> None:
         del raw, batch
 
 
-@pytest.mark.parametrize("cls", CLASSES)
-def test_batches_handed_to_jax_stay_intact(cls: type[ferrb.PrioritizedReplayBuffer]) -> None:
+@pytest.mark.parametrize("kind", KINDS)
+def test_batches_handed_to_jax_stay_intact(kind: str) -> None:
     """`device_put` may alias NumPy memory on CPU and copies late elsewhere."""
-    buffer = filled(cls)
+    buffer = filled()
     held, aliased = [], 0
     with jax.transfer_guard("disallow"):
         for batch_size in list(range(1, 65)) * 3:
-            batch = buffer.sample(batch_size)
+            batch = draw(buffer, kind, batch_size)
             indexes = batch.pop("indexes")
             contents = copied(batch)
             on_device = jax.device_put(batch)

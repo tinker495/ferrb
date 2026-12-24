@@ -62,10 +62,13 @@ pub struct ReplayConfig {
     pub observations: Vec<ColumnSpec>,
     pub action: ColumnSpec,
     pub n_step: usize,
+    /// Steps that must follow a slot, itself included, before it can be sampled, unless its
+    /// episode ends earlier. Sequences up to this long are only cut by episode ends.
+    pub horizon: usize,
     pub gamma: f64,
     pub window: WindowSpec,
     pub storage_mode: StorageMode,
-    /// `None` samples uniformly.
+    /// `None` keeps no priorities and samples uniformly.
     pub priority: Option<PriorityConfig>,
     pub seed: u64,
 }
@@ -100,6 +103,7 @@ impl ReplayConfig {
             observations: self.observations.clone(),
             action: self.action.clone(),
             n_step: self.n_step,
+            horizon: self.horizon,
             gamma: self.gamma,
             window: self.window,
             storage_mode: self.storage_mode,
@@ -139,11 +143,11 @@ impl ReplayConfig {
         require((0.0..=1.0).contains(&self.gamma), &|| {
             format!("gamma must be between 0 and 1, got {}", self.gamma)
         })?;
-        require(self.window.future_steps > 0, &|| {
-            "sequence_length must be at least 1".into()
-        })?;
-        require(!self.window.mask_future || self.n_step == 1, &|| {
-            "sequences hold the reward of every step; n_step must be 1".into()
+        require(self.horizon >= self.n_step, &|| {
+            format!(
+                "horizon must be at least n_step, which is {}, got {}",
+                self.n_step, self.horizon
+            )
         })?;
         require(
             self.window.past_obs == 1 || self.storage_mode == StorageMode::LinkedRing,
@@ -208,7 +212,7 @@ impl ReplayConfig {
 #[derive(Debug)]
 pub struct BatchRows<'a> {
     pub window: WindowRows<'a>,
-    /// Required exactly when the buffer is prioritized.
+    /// Required exactly when the batch is drawn by priority.
     pub priority: Option<PriorityRows<'a>>,
 }
 
@@ -252,6 +256,7 @@ struct SamplePlan {
     chunks: usize,
     /// Strata per shard.
     counts: Vec<usize>,
+    uniform: bool,
     beta: f64,
     min_priority: f64,
 }
@@ -262,14 +267,13 @@ pub struct Replay {
     shards: Vec<Shard>,
     /// First worker of each shard, followed by the number of workers.
     first_workers: Vec<usize>,
-    router: Box<dyn ShardRouter>,
     rng: Mutex<StreamRng>,
     births: AtomicU32,
     /// Largest priority seen, in tree scale, as `f64` bits. The bits of positive floats order
     /// like the floats themselves.
     max_priority: AtomicU64,
-    /// Observation bytes of one sampled row.
-    row_bytes: usize,
+    /// Bytes of one observation over all columns, with every stacked frame.
+    observation_bytes: usize,
 }
 
 impl Replay {
@@ -287,22 +291,17 @@ impl Replay {
                 )
             })
             .collect();
-        let observation_bytes: usize = config
-            .observations
-            .iter()
-            .map(ColumnSpec::stacked_bytes)
-            .sum();
         Ok(Self {
             shards,
             first_workers,
-            router: match config.priority {
-                Some(_) => Box::new(PrioritizedRouter),
-                None => Box::new(UniformRouter),
-            },
             rng: Mutex::new(StreamRng::new(config.seed)),
             births: AtomicU32::new(0),
             max_priority: AtomicU64::new(1f64.to_bits()),
-            row_bytes: observation_bytes * (config.window.future_steps + 1),
+            observation_bytes: config
+                .observations
+                .iter()
+                .map(ColumnSpec::stacked_bytes)
+                .sum(),
             config,
         })
     }
@@ -386,11 +385,25 @@ impl Replay {
             .fetch_max(priority.to_bits(), Ordering::Relaxed);
     }
 
-    /// Fills `out` with a batch. Called from one thread, the same seed and history give the same
-    /// batch bit for bit, however many threads gather it.
-    pub fn sample(&self, beta: f64, mut out: BatchRows<'_>) -> Result<(), EmptyReplay> {
-        debug_assert_eq!(out.priority.is_some(), self.config.priority.is_some());
+    /// Fills `out` with a batch, drawn by priority unless it is `uniform` or the buffer has none.
+    /// `beta` only matters for the weights of the former. Called from one thread, the same seed
+    /// and history give the same batch bit for bit, however many threads gather it.
+    pub fn sample(
+        &self,
+        beta: f64,
+        uniform: bool,
+        mut out: BatchRows<'_>,
+    ) -> Result<(), EmptyReplay> {
+        let uniform = uniform || self.config.priority.is_none();
+        assert_eq!(out.priority.is_some(), !uniform);
+        let router: &dyn ShardRouter = if uniform {
+            &UniformRouter
+        } else {
+            &PrioritizedRouter
+        };
         let batch_size = out.window.rows;
+        // Observation bytes of one row: transitions hold two of them.
+        let row_bytes = self.observation_bytes * (out.window.outcome.steps() + 1);
         let summaries: Vec<_> = self.shards.iter().map(Shard::summary).collect();
         if summaries.iter().all(|summary| summary.ready_count == 0) {
             return Err(EmptyReplay);
@@ -398,12 +411,10 @@ impl Replay {
         let plan = {
             let mut rng = self.rng.lock();
             SamplePlan {
-                counts: self
-                    .router
-                    .allocate_counts(&summaries, batch_size, &mut rng),
+                counts: router.allocate_counts(&summaries, batch_size, &mut rng),
                 seed: rng.next_u64(),
-                chunks: batch_size
-                    .div_ceil((CHUNK_BYTES / self.row_bytes).clamp(1, MAX_CHUNK_ROWS)),
+                chunks: batch_size.div_ceil((CHUNK_BYTES / row_bytes).clamp(1, MAX_CHUNK_ROWS)),
+                uniform,
                 beta,
                 min_priority: summaries
                     .iter()
@@ -431,7 +442,7 @@ impl Replay {
                 )
             })
             .collect();
-        let tasks = batch_size * self.row_bytes / TASK_BYTES;
+        let tasks = batch_size * row_bytes / TASK_BYTES;
         if tasks > 1 && (batch_size >= PARALLEL_BATCH || self.rebuilds_frames()) {
             // No task holds a lock while it waits for others, so a waiting writer cannot
             // deadlock with them.
@@ -480,10 +491,14 @@ impl Replay {
                     .take(end_rank)
                     .skip(first_rank)
                 {
+                    owners[row] = shard;
+                    if plan.uniform {
+                        slots[row] = state.draw_uniformly(&mut rng);
+                        continue;
+                    }
                     let stratum = chunk + rank * plan.chunks - first_stratum;
                     let draw = state.draw(stratum, count, &mut rng);
                     slots[row] = draw.slot;
-                    owners[row] = shard;
                     if let Some(priority) = &mut out.priority {
                         // Another thread may have lowered a priority below the minimum seen when
                         // the call started.

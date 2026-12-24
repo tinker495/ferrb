@@ -43,7 +43,7 @@ Existing invariant and contract tests are protected: do not weaken, delete or sk
 - Keep each one to a single purpose, and write it in English.
 - Describe what happened before, what happens now, and the command that shows it.
 - Back performance claims with numbers from `uv run --group bench python -m benchmarks` or `cargo bench -p ferrb-core`, before and after the change.
-- Discuss new features in an issue first, above all those listed as [non-goals](docs/architecture.md#non-goals-for-v01).
+- Discuss new features in an issue first, above all those listed as [non-goals](docs/architecture.md#non-goals).
 - Update the companion under `docs/ko/` when you change a canonical document. If you do not write Korean, say so in the pull request.
 
 By contributing, you agree that your work is licensed under the [MIT License](LICENSE).

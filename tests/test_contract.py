@@ -1,7 +1,7 @@
 """The API contract of SPEC section 4: formats, conversions, semantics and errors."""
 
 import math
-from typing import Any, TypeVar
+from typing import Any
 
 import jax.numpy as jnp
 import ml_dtypes
@@ -10,23 +10,14 @@ import pytest
 
 import ferrb
 
-TRANSITIONS = [
-    ferrb.ReplayBuffer,
-    ferrb.PrioritizedReplayBuffer,
-    ferrb.ConcurrentPrioritizedReplayBuffer,
-]
-SEQUENCES = [ferrb.SequenceReplayBuffer, ferrb.PrioritizedSequenceReplayBuffer]
 K = 4
-Buffer = TypeVar("Buffer", bound=ferrb.ReplayBuffer)
 
 
-def make(cls: type[Buffer], capacity: int = 100, **options: Any) -> Buffer:
+def make(capacity: int = 100, **options: Any) -> ferrb.ReplayBuffer:
     """A buffer of scalar observations and actions, unless `options` say otherwise."""
-    if cls in SEQUENCES:
-        options.setdefault("sequence_length", K)
     options.setdefault("observation_space", {"unified_obs": (1,)})
     options.setdefault("action_shape", (1,))
-    return cls(capacity, **options)
+    return ferrb.ReplayBuffer(capacity, **options)
 
 
 def fill(buffer: ferrb.ReplayBuffer, steps: int, *, start: int = 0, **flags: Any) -> None:
@@ -35,17 +26,24 @@ def fill(buffer: ferrb.ReplayBuffer, steps: int, *, start: int = 0, **flags: Any
         buffer.add({"unified_obs": [t]}, [t], t, {"unified_obs": [t + 1]}, False, **flags)
 
 
-@pytest.mark.parametrize("cls", TRANSITIONS + SEQUENCES)
-def test_batch_format(cls: type[ferrb.ReplayBuffer]) -> None:
+@pytest.mark.parametrize(
+    ("alpha", "uniform"), [(None, False), (None, True), (0.6, False), (0.6, True)]
+)
+@pytest.mark.parametrize("sequence", [False, True])
+def test_batch_format(alpha: float | None, uniform: bool, sequence: bool) -> None:
     space = {"unified_obs": (5,), "unified_pixels": (8, 8, 4), "critic_scale": ()}
     dtypes = {"unified_obs": np.float32, "unified_pixels": np.uint8, "critic_scale": np.float32}
-    buffer = make(cls, observation_space=space, action_shape=(2, 3), worker_size=2)
+    buffer = make(observation_space=space, action_shape=(2, 3), worker_size=2, alpha=alpha)
+    assert buffer.prioritized == (alpha is not None)
     row = {key: np.zeros((2, *shape), dtypes[key]) for key, shape in space.items()}
     for _ in range(20):
         buffer.add(row, np.zeros((2, 2, 3)), np.zeros(2), row, np.zeros(2, bool))
-    batch = buffer.sample(7)
+    batch = (
+        buffer.sample_sequences(7, K, uniform=uniform)
+        if sequence
+        else buffer.sample(7, uniform=uniform)
+    )
 
-    sequence = cls in SEQUENCES
     steps = (7, K) if sequence else (7,)
     expected = {
         "actions": (np.float32, (*steps, 2, 3)),
@@ -54,7 +52,7 @@ def test_batch_format(cls: type[ferrb.ReplayBuffer]) -> None:
     }
     if sequence:
         expected["filled"] = (np.bool_, steps)
-    if issubclass(cls, ferrb.PrioritizedReplayBuffer):
+    if alpha is not None and not uniform:
         expected |= {"weights": (np.float32, (7,)), "indexes": (np.uint64, (7,))}
     observations = {"obses": (7, K + 1)} if sequence else {"obses": (7,), "nxtobses": (7,)}
 
@@ -73,7 +71,7 @@ def test_batch_format(cls: type[ferrb.ReplayBuffer]) -> None:
 )
 def test_dtypes_round_trip(dtype: str) -> None:
     numpy_dtype = np.dtype(ml_dtypes.bfloat16 if dtype == "bfloat16" else dtype)
-    buffer = make(ferrb.ReplayBuffer, observation_dtypes={"unified_obs": dtype}, action_dtype=dtype)
+    buffer = make(observation_dtypes={"unified_obs": dtype}, action_dtype=dtype)
     value = np.array([113], numpy_dtype)
     buffer.add({"unified_obs": value}, value, 0.0, {"unified_obs": value + value}, False)
     batch = buffer.sample(2)
@@ -104,7 +102,7 @@ def test_dtypes_round_trip(dtype: str) -> None:
     [bool, np.bool_, lambda x: [x], lambda x: np.array(x), lambda x: np.array([[x]]), jnp.array],
 )
 def test_single_rows_come_in_many_shapes(scalar: Any, flag: Any) -> None:
-    buffer = make(ferrb.PrioritizedReplayBuffer, alpha=1.0, eps=1e-12)
+    buffer = make(alpha=1.0, eps=1e-12)
     state = {"unified_obs": scalar(1.0)}
     for reward, terminated in ((2.0, True), (3.0, False)):
         buffer.add(
@@ -129,7 +127,7 @@ def test_single_rows_come_in_many_shapes(scalar: Any, flag: Any) -> None:
 
 def test_unusual_memory_layouts_are_read_correctly() -> None:
     space = {"unified_obs": (3, 4)}
-    buffer = make(ferrb.ReplayBuffer, observation_space=space, worker_size=2)
+    buffer = make(observation_space=space, worker_size=2)
     rows = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
     strided = np.repeat(rows, 2, axis=2)[:, :, ::2]
     unaligned = np.zeros(rows.nbytes + 1, np.uint8)[1:].view(np.float32).reshape(rows.shape)
@@ -148,7 +146,7 @@ def test_unusual_memory_layouts_are_read_correctly() -> None:
 def test_n_step_returns_stop_at_episode_ends(
     storage_mode: str, terminated: bool, done: float
 ) -> None:
-    buffer = make(ferrb.ReplayBuffer, n_step=3, gamma=0.5, storage_mode=storage_mode)
+    buffer = make(n_step=3, gamma=0.5, storage_mode=storage_mode)
     fill(buffer, 4)
     assert len(buffer) == 2  # Steps 2 and 3 still wait for the rest of their window.
     buffer.add({"unified_obs": [4]}, [4], 4, {"unified_obs": [99]}, terminated, not terminated)
@@ -172,7 +170,7 @@ def test_n_step_returns_stop_at_episode_ends(
 
 
 def test_a_scalar_flag_holds_for_every_worker() -> None:
-    buffer = make(ferrb.ReplayBuffer, worker_size=3)
+    buffer = make(worker_size=3)
     rows = {"unified_obs": np.arange(3.0)}
     buffer.add(rows, [0, 1, 2], np.zeros(3), rows, True)
     assert buffer.sample(64)["terminateds"].all()
@@ -181,11 +179,11 @@ def test_a_scalar_flag_holds_for_every_worker() -> None:
 
 
 def test_sequences_are_masked_beyond_their_episode() -> None:
-    buffer = make(ferrb.SequenceReplayBuffer)
+    buffer = make(horizon=K)
     fill(buffer, 5)
     buffer.add({"unified_obs": [5]}, [5], 5, {"unified_obs": [6]}, True)
     fill(buffer, 5, start=20)
-    batch = buffer.sample(300)
+    batch = buffer.sample_sequences(300, K)
     first = batch["actions"][:, 0, 0]
     # Episode one ends after step 5; of the second, only two sequences are complete.
     assert set(first) == {0, 1, 2, 3, 4, 5, 20, 21}
@@ -201,9 +199,9 @@ def test_sequences_are_masked_beyond_their_episode() -> None:
 
 
 def test_masked_rows_leave_no_trace() -> None:
-    options: dict[str, Any] = {"worker_size": 2, "n_step": 2, "seed": 3}
-    masked = make(ferrb.PrioritizedReplayBuffer, **options)
-    split = make(ferrb.ConcurrentPrioritizedReplayBuffer, **options)
+    options: dict[str, Any] = {"worker_size": 2, "n_step": 2, "alpha": 0.6, "seed": 3}
+    masked = make(**options)
+    split = make(**options)
     rng = np.random.default_rng(0)
     for t in range(200):
         mask = rng.random(2) < 0.7
@@ -222,7 +220,7 @@ def test_masked_rows_leave_no_trace() -> None:
 @pytest.mark.parametrize("mode", ["global_min", "batch_max"])
 def test_priorities_steer_sampling_and_weights(mode: str) -> None:
     alpha, eps, beta = 0.7, 0.1, 0.5
-    buffer = make(ferrb.PrioritizedReplayBuffer, alpha=alpha, eps=eps, is_weight_mode=mode)
+    buffer = make(alpha=alpha, eps=eps, is_weight_mode=mode)
     error = np.array([0.5, 1.0, 2.0, 8.0])
     for step in range(4):
         fill(buffer, 1, start=step, priorities=-error[step])
@@ -241,7 +239,7 @@ def test_priorities_steer_sampling_and_weights(mode: str) -> None:
 
 
 def test_without_eps_a_zero_priority_is_rejected() -> None:
-    buffer = make(ferrb.PrioritizedReplayBuffer, alpha=1.0, eps=0.0)
+    buffer = make(alpha=1.0, eps=0.0)
     fill(buffer, 1, priorities=3.0)
     fill(buffer, 1, start=1, priorities=1.0)
     batch = buffer.sample(4000, 1.0)
@@ -256,7 +254,7 @@ def test_without_eps_a_zero_priority_is_rejected() -> None:
 
 def test_one_seed_gives_one_history() -> None:
     def run(seed: int) -> list[Any]:
-        buffer = make(ferrb.PrioritizedReplayBuffer, seed=seed)
+        buffer = make(alpha=0.6, seed=seed)
         history = []
         for start in range(0, 200, 20):
             fill(buffer, 20, start=start)
@@ -300,14 +298,14 @@ STEP: dict[str, Any] = {
 def test_invalid_steps_are_rejected(
     change: dict[str, Any], error: type[Exception], message: str
 ) -> None:
-    buffer = make(ferrb.PrioritizedReplayBuffer)
+    buffer = make(alpha=0.6)
     with pytest.raises(error, match=message):
         buffer.add(**(STEP | change))
     assert len(buffer) == 0
 
 
 def test_observations_that_would_lose_precision_are_rejected() -> None:
-    buffer = make(ferrb.ReplayBuffer, observation_dtypes={"unified_obs": "uint8"})
+    buffer = make(observation_dtypes={"unified_obs": "uint8"})
     with pytest.raises(TypeError, match="float64, which does not convert to uint8"):
         buffer.add(**STEP)
 
@@ -346,26 +344,30 @@ def test_observations_that_would_lose_precision_are_rejected() -> None:
 def test_invalid_options_are_rejected(
     options: dict[str, Any], error: type[Exception], message: str
 ) -> None:
+    defaults: dict[str, Any] = {"alpha": 0.6}
     with pytest.raises(error, match=message):
-        make(ferrb.PrioritizedReplayBuffer, **options)
+        make(**(defaults | options))
 
 
 def test_sequences_check_their_options() -> None:
-    for options, message in (
-        ({"sequence_length": 0}, "sequence_length"),
-        ({"n_step": 2}, "n_step must be 1"),
-        ({"capacity": K}, "needs 5"),
-    ):
+    invalid: list[tuple[dict[str, Any], str]] = [
+        ({"horizon": 0}, "horizon must be at least n_step"),
+        ({"n_step": 2, "horizon": 1}, "horizon must be at least n_step"),
+        ({"capacity": K, "horizon": K}, "needs 5"),
+    ]
+    for options, message in invalid:
         with pytest.raises(ValueError, match=message):
-            make(ferrb.SequenceReplayBuffer, **options)
-    with pytest.raises(TypeError, match="sequence_length"):
-        ferrb.SequenceReplayBuffer(100, {"unified_obs": (1,)}, (1,))  # type: ignore[call-arg]
+            make(**options)
+    buffer = make(horizon=K)
+    fill(buffer, K)
+    with pytest.raises(ValueError, match="length must be at least 1"):
+        buffer.sample_sequences(1, 0)
+    with pytest.raises(TypeError, match="length"):
+        buffer.sample_sequences(1)  # type: ignore[call-arg]
 
 
 def test_invalid_requests_are_rejected() -> None:
-    buffer = ferrb.ConcurrentPrioritizedReplayBuffer(
-        100, {"unified_obs": (1,)}, (1,), worker_size=2
-    )
+    buffer = ferrb.ReplayBuffer(100, {"unified_obs": (1,)}, (1,), worker_size=2, alpha=0.6)
     with pytest.raises(ValueError, match="no complete transition"):
         buffer.sample(1)
     for worker in (-1, 2):

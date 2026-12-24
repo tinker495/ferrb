@@ -96,7 +96,16 @@ fn run(config: &RingConfig, steps: usize, seed: u64) {
 #[test]
 fn metadata_matches_the_reference_at_every_step() {
     for compress in [false, true] {
-        for (n_step, sequence) in [(1, None), (3, None), (5, None), (1, Some(1)), (1, Some(5))] {
+        // v0.2 lets n-step returns and longer horizons share a ring, hence the last two.
+        for (n_step, sequence) in [
+            (1, None),
+            (3, None),
+            (5, None),
+            (1, Some(1)),
+            (1, Some(5)),
+            (3, Some(5)),
+            (2, Some(3)),
+        ] {
             for storage_mode in [StorageMode::LinkedRing, StorageMode::ExplicitNext] {
                 if compress && storage_mode == StorageMode::ExplicitNext {
                     continue;
@@ -141,12 +150,11 @@ impl Line {
                 observations: vec![scalar("unified_obs")],
                 action: scalar("action"),
                 n_step,
+                horizon: n_step,
                 gamma: 0.5,
                 window: WindowSpec {
                     past_obs: 1,
-                    future_steps: 1,
                     pad_past: PadPolicy::RepeatFirst,
-                    mask_future: false,
                 },
                 storage_mode: StorageMode::LinkedRing,
             }),

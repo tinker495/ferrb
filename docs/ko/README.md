@@ -9,8 +9,9 @@
 - **균등·우선순위 리플레이(PER)**: importance weight와 오차가 누적되지 않는 `f64` 우선순위 트리를 쓴다.
 - **n-step 리턴**: 에피소드 끝에서 끊고 `terminated`와 `truncated`를 구분한다.
 - **FrameStack 압축**: 스텝마다 프레임 하나만 저장하고, 샘플링할 때 비트 단위로 똑같이 복원한다.
-- **시퀀스 리플레이**: SPR·BBF 방식 학습기에 관측 `K + 1`개를 이어서 제공한다.
+- **시퀀스 리플레이**: SPR·BBF 방식 학습기에 관측 `K + 1`개를 이어서 제공한다. 전이와 같은 버퍼에서 뽑는다.
 - **동시성 PER**: Sebulba·APE-X 방식 학습에서 actor 스레드가 쓰는 동안 learner 스레드가 샘플링한다.
+- **JAX·PyTorch로 빠르게 전달**: 배치를 64바이트로 정렬하거나 CUDA pinned 메모리에 두고, 백그라운드 스레드가 미리 뽑아 전송한다.
 
 ## 설치
 
@@ -39,13 +40,14 @@ import ferrb
 WORKERS, N_STEP, GAMMA = 8, 3, 0.99
 
 envs = gym.make_vec("CartPole-v1", num_envs=WORKERS)
-buffer = ferrb.PrioritizedReplayBuffer(
+buffer = ferrb.ReplayBuffer(
     100_000,  # 전체 worker의 슬롯 수
     {"unified_obs": (4,)},
     (1,),
     worker_size=WORKERS,
     n_step=N_STEP,
     gamma=GAMMA,
+    alpha=0.6,  # 우선순위 샘플링. 빼면 균등하게 뽑는다
 )
 
 obs, _ = envs.reset(seed=0)
@@ -75,19 +77,28 @@ buffer.update_priorities(batch["indexes"], td_errors)
 
 에피소드 끝에서 `nxtobs_t`는 리셋 후 관측이 아니라 마지막 관측이어야 한다. Gymnasium의 기본 autoreset 모드는 마지막 관측을 그대로 돌려주고, 이어서 `store_mask`로 건너뛸 더미 스텝을 낸다.
 
-## 버퍼
+## 버퍼 하나로 모든 용도에
 
-| 클래스 | 샘플링 대상 | 용도 |
-| --- | --- | --- |
-| `ReplayBuffer` | 전이, 균등 | DQN, SAC, TD3 |
-| `PrioritizedReplayBuffer` | 전이, 우선순위 | PER, Rainbow 계열 |
-| `SequenceReplayBuffer` | `K`스텝 시퀀스, 균등 | 우선순위를 쓰지 않는 SPR 방식 학습기 |
-| `PrioritizedSequenceReplayBuffer` | `K`스텝 시퀀스, 첫 전이의 우선순위 | SPR, BBF |
-| `ConcurrentPrioritizedReplayBuffer` | 전이, 우선순위 | `add_worker(worker_id, ...)`를 호출하는 actor 스레드 |
+`ReplayBuffer`는 스텝을 저장하고, 무엇을 뽑을지는 호출마다 정한다.
 
-모든 클래스의 생성자 인자는 같고, 시퀀스 클래스에는 `sequence_length`도 필요하다. 인자별 설명은 [타입 스텁](../../python/ferrb/__init__.pyi)에 있다. `sample`은 NumPy 배열을 담은 dict를 돌려준다.
+| 메서드 | 하는 일 |
+| --- | --- |
+| `add(...)` | 모든 worker의 한 스텝을 기록한다 |
+| `add_worker(worker_id, ...)` | worker 하나의 한 스텝을 기록한다. 여러 actor 스레드가 동시에 호출할 수 있다 |
+| `sample(batch_size)` | 전이를 뽑는다. DQN, SAC, TD3, Rainbow용 |
+| `sample_sequences(batch_size, length)` | `length`(`K`)스텝 시퀀스를 뽑는다. SPR, BBF용 |
+| `update_priorities(indexes, priorities)` | 우선순위를 갱신한다 |
+| `prefetch(batch_size, ...)` | 백그라운드 스레드에서 두 종류의 배치를 미리 뽑는다 |
 
-| 키 | 전이 | 시퀀스 |
+샘플링 방식은 생성자 인자 세 개가 정한다.
+
+- **`alpha`**를 주면 우선순위를 쓴다. 기본값 `None`에서는 균등하게 뽑고, 우선순위와 관련된 인자와 호출은 모두 `ValueError`를 낸다. 우선순위 버퍼에서도 `uniform=True`로 균등 배치를 뽑을 수 있다.
+- **`n_step`**은 전이에만 적용한다. 시퀀스에는 스텝별 보상이 그대로 담긴다.
+- **`horizon`**은 슬롯을 샘플링하기 전에 확보해야 하는 스텝 수로, 기본값은 `n_step`이다. 시퀀스가 최신 스텝을 넘어가면 거기서 끊고 빈 부분을 `filled`로 표시한다. 이런 시퀀스를 피하려면 `horizon`을 시퀀스 길이로 둔다.
+
+인자별 설명은 [타입 스텁](../../python/ferrb/__init__.pyi)에 있다. 배치는 NumPy 배열을 담은 dict다.
+
+| 키 | `sample` | `sample_sequences` |
 | --- | --- | --- |
 | `obses` | `(B, *obs)`의 dict | `(B, K + 1, *obs)`의 dict |
 | `nxtobses` | `(B, *obs)`의 dict | – |
@@ -95,10 +106,48 @@ buffer.update_priorities(batch["indexes"], td_errors)
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |
 | `terminateds` | `float32 (B, 1)` | `bool (B, K)` |
 | `filled` | – | `bool (B, K)` |
-| `weights`, `indexes` (우선순위 버퍼) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
+| `weights`, `indexes` (우선순위로 뽑을 때) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
-기본값인 `reuse_pool=True`에서는 이후의 `sample`이 이전 배치의 배열을 덮어쓴다. 단, 그 배열을 아무도 참조하지 않을 때만 그렇게 한다.
+기본값인 `reuse_pool=True`에서는 이후의 배치가 이전 배치의 배열을 덮어쓴다. 단, 그 배열을 아무도 참조하지 않을 때만 그렇게 한다.
 
+### v0.1에서 옮기기
+
+나머지 네 클래스를 `ReplayBuffer`가 대신한다.
+
+| v0.1 | v0.2 |
+| --- | --- |
+| `PrioritizedReplayBuffer(...)` | `ReplayBuffer(..., alpha=0.6)` |
+| `ConcurrentPrioritizedReplayBuffer(...)` | `ReplayBuffer(..., alpha=0.6)` |
+| `SequenceReplayBuffer(..., sequence_length=K)`, `sample(B)` | `ReplayBuffer(..., horizon=K)`, `sample_sequences(B, K)` |
+| `PrioritizedSequenceReplayBuffer(..., sequence_length=K)`, `sample(B)` | `ReplayBuffer(..., horizon=K, alpha=0.6)`, `sample_sequences(B, K)` |
+
+`update_priorities`는 이제 `uint64` 인덱스만 받는다. JAX가 장치로 옮기면서 인덱스를 경고 없이 `uint32`로 줄이기 때문이다.
+
+## GPU에 배치 공급하기
+
+`prefetch`는 학습기가 현재 배치를 계산하는 동안 다음 배치를 뽑아 장치로 옮긴다.
+
+```python
+import jax
+
+
+def to_device(batch):
+    indexes = batch.pop("indexes")  # update_priorities에 쓰도록 호스트에 남긴다
+    return jax.device_put(batch), indexes
+
+
+with buffer.prefetch(256, depth=2, transform=to_device) as batches:
+    for _, (batch, indexes) in zip(range(1_000), batches):
+        td_errors = train_step(batch)  # 직접 작성한 학습 스텝
+        buffer.update_priorities(indexes, td_errors)
+```
+
+현재 배치의 우선순위를 갱신하기 전에 최대 `depth`개의 배치를 미리 뽑는다. 별도 스레드가 동시에 뽑으므로 같은 시드라도 실행마다 결과가 다를 수 있다.
+
+`pool_memory="pinned"`는 CUDA가 더 빨리 복사하는 page-locked 메모리에 배치를 둔다. `libcudart`는 실행할 때 찾으며, 없으면 `RuntimeError`를 낸다. 다른 방식으로 배열을 할당하려면 `allocator=`에 함수를 넘긴다.
+
+- **JAX에서는 기본값 `"aligned"`부터 쓴다.** JAX가 모든 배치를 자체 버퍼에 한 번 더 복사하므로 pinned 메모리의 이득이 없다. JAX가 GPU를 처음 쓰기 전에 `jax.config.update("jax_pjrt_client_create_options", {"should_stage_host_to_device_transfers": False})`를 실행하면 이 복사를 끌 수 있지만, 계속 쓸지는 전체 학습 스텝을 측정해 보고 정한다.
+- **PyTorch**에서는 `non_blocking=True` 복사가 끝날 때까지 배치의 참조를 유지해야 한다. PyTorch는 참조를 잡지 않으므로, 그러지 않으면 `ferrb`가 같은 메모리에 다음 배치를 쓸 수 있다.
 ## 버퍼가 보장하는 것
 
 1. **종료와 중단은 다르다.** `terminated`만 부트스트랩을 막는다. 둘 다 n-step 윈도우를 끝내고 실제 마지막 관측을 보존한다.
@@ -124,23 +173,23 @@ uv run --group bench python -m benchmarks
 
 | 작업 | `ferrb` | `cpprb` | 한도 |
 | --- | --- | --- | --- |
-| `add`, worker 1개, 균등 | 0.751 / 0.434 µs | 11.507 / 10.856 µs | 2 µs |
-| `add`, worker 1개, PER, 3-step | 0.635 / 0.493 µs | 115.259 / 105.094 µs | 2 µs |
-| `add`, worker 8개, 균등 | worker당 0.334 / 0.214 µs | worker당 1.545 / 1.457 µs | 0.5 µs |
-| `add`, worker 8개, PER, 3-step | worker당 0.423 / 0.296 µs | worker당 121.942 / 118.844 µs | 0.5 µs |
-| `add`, worker 64개, 균등 | worker당 0.396 / 0.269 µs | worker당 0.372 / 0.350 µs | 0.5 µs |
-| `add`, worker 64개, PER, 3-step | worker당 0.431 / 0.301 µs | worker당 119.290 / 117.593 µs | 0.5 µs |
-| `add`, worker 256개, 균등 | worker당 0.410 / 0.307 µs | **worker당 0.243 / 0.240 µs** | 0.5 µs |
-| `add`, worker 256개, PER, 3-step | worker당 0.474 / 0.363 µs | worker당 122.592 / 119.339 µs | 0.5 µs |
-| `sample(512)` + `update_priorities` | 0.160 / 0.153 ms | 0.340 / 0.332 ms | 0.3 ms |
-| `sample(16384)` + `update_priorities` | 3.385 / 3.330 ms | 11.818 / 11.690 ms | 7 ms |
-| Atari 100만 스텝의 메모리 | 6.689 GiB (7.182 GB) | 32.980 GiB (35.412 GB), 외삽 | 7 GiB |
+| `add`, worker 1개, 균등 | 0.601 / 0.451 µs | 11.875 / 11.199 µs | 2 µs |
+| `add`, worker 1개, PER, 3-step | 0.664 / 0.527 µs | 129.550 / 114.536 µs | 2 µs |
+| `add`, worker 8개, 균등 | worker당 0.338 / 0.215 µs | worker당 1.643 / 1.532 µs | 0.5 µs |
+| `add`, worker 8개, PER, 3-step | worker당 0.428 / 0.298 µs | worker당 128.973 / 124.830 µs | 0.5 µs |
+| `add`, worker 64개, 균등 | worker당 0.408 / 0.283 µs | worker당 0.353 / 0.333 µs | 0.5 µs |
+| `add`, worker 64개, PER, 3-step | worker당 0.402 / 0.285 µs | worker당 114.954 / 112.818 µs | 0.5 µs |
+| `add`, worker 256개, 균등 | worker당 0.401 / 0.309 µs | **worker당 0.230 / 0.223 µs** | 0.5 µs |
+| `add`, worker 256개, PER, 3-step | worker당 0.443 / 0.348 µs | worker당 126.333 / 125.929 µs | 0.5 µs |
+| `sample(512)` + `update_priorities` | 0.149 / 0.143 ms | 0.369 / 0.363 ms | 0.3 ms |
+| `sample(16384)` + `update_priorities` | 3.324 / 3.298 ms | 12.478 / 12.449 ms | 7 ms |
+| Atari 100만 스텝의 메모리 | 6.690 GiB (7.184 GB) | 32.980 GiB (35.412 GB), 외삽 | 7 GiB |
 
 수치를 읽을 때 다음을 함께 고려해야 한다.
 
 - **worker가 많은 균등 `add`는 `cpprb`가 더 빠르다.** 256개에서는 `cpprb`가 앞서고, 64개에서도 평균은 `cpprb`가 조금 낮다.
-- **가득 찬 버퍼에서는 샘플링이 느려진다.** 슬롯 100만 개를 모두 쓰면 `sample(512)`와 갱신에 0.352 / 0.345 ms가 걸려 한도 0.3 ms를 넘는다. 한도는 50,000행 적재 상태에 적용한다.
-- **worker 256개 PER의 여유는 약 5%다.** 더 느리거나 바쁜 머신에서는 한도를 넘을 수 있다.
+- **가득 찬 버퍼에서는 샘플링이 느려진다.** 슬롯 100만 개를 모두 쓰면 `sample(512)`와 갱신에 0.316 / 0.309 ms가 걸려 한도 0.3 ms를 넘는다. 한도는 50,000행 적재 상태에 적용한다.
+- **PER `add`의 평균은 한도에 가깝다.** 프로세스 20개로 재면 worker 8개에서 0.395–0.471 µs, 256개에서 0.440–0.486 µs였다. 다른 작업이 잠깐 끼어들면 한도를 넘을 수 있다. 전체 실행 세 번 중 한 번은 worker 8개의 평균이 0.520 µs였다.
 - **`cpprb`에는 다중 worker용 n-step 모드가 없다.** 그래서 worker마다 작은 `cpprb` 버퍼에서 전이를 완성한 뒤 공용 버퍼로 복사한다.
 - **메모리**는 `84x84x4 uint8` 스택 100만 개를 PER과 3-step 리턴으로 저장한 새 프로세스의 상주 크기다. 원본 프레임만으로도 6.571 GiB다. `cpprb` 값은 버퍼만 센 것으로, 100,000스텝에서 측정한 3.541 GB를 10배 했다. 이때 현재 관측은 압축하고 다음 관측은 통째로 저장했다.
 
@@ -149,7 +198,7 @@ uv run --group bench python -m benchmarks
 | 크레이트 | 역할 |
 | --- | --- |
 | [`crates/ferrb-core`](../../crates/ferrb-core) | 순수 Rust 엔진: 링, n-step 리턴, 트리, 샤드, 윈도우 복원. Python 의존성이 없고 `#![forbid(unsafe_code)]`를 적용한다. |
-| [`crates/ferrb-py`](../../crates/ferrb-py) | PyO3 바인딩: 인자 검사, NumPy 변환, GIL 처리, 출력 배열을 재사용하는 `BatchPool`. |
+| [`crates/ferrb-py`](../../crates/ferrb-py) | PyO3 바인딩: 인자 검사, NumPy 변환, GIL 처리, 출력 배열을 재사용하는 `BatchPool`, 배치를 미리 뽑는 `Prefetcher`. |
 
 ## 기여
 

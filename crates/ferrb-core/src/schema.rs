@@ -66,14 +66,10 @@ impl ColumnSpec {
     }
 }
 
-/// Steps around a sampled slot that one sample reads.
+/// Steps before a sampled slot that every sample reads. Those after it depend on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     /// Observations up to and including the sampled step: 1, or the frame stack depth.
     pub past_obs: usize,
-    /// Transitions from the sampled step on: 1, or the sequence depth `K`.
-    pub future_steps: usize,
     pub pad_past: PadPolicy,
-    /// Emit `(K + 1)`-step sequences with a `filled` mask instead of single transitions.
-    pub mask_future: bool,
 }

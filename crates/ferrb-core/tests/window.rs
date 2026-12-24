@@ -14,10 +14,10 @@ fn assert_observation(buffers: &[Vec<u8>], at: usize, expected: &[Vec<u8>; 2], c
     }
 }
 
-/// Gathers every sampleable step in one batch and compares it with the reference.
-fn check(harness: &Harness) {
+/// Gathers every sampleable step in one batch, as transitions or as sequences of some `length`,
+/// and compares it with the reference.
+fn check(harness: &Harness, length: Option<usize>) {
     let (ring, reference) = (&harness.ring, &harness.streams.reference);
-    let window = reference.config.window;
     let picks: Vec<_> = harness
         .held()
         .filter(|&(.., slot)| ring.is_ready(slot))
@@ -27,7 +27,7 @@ fn check(harness: &Harness) {
     }
     let slots: Vec<u32> = picks.iter().map(|&(.., slot)| slot as u32).collect();
     let config = &reference.config;
-    let mut buffers = Buffers::new(slots.len(), &config.observations, &config.action, &window);
+    let mut buffers = Buffers::new(slots.len(), &config.observations, &config.action, length);
     {
         // Through every entry point: a split-off chunk, then two runs inside the rest.
         let mut rest = buffers.window_rows();
@@ -42,14 +42,12 @@ fn check(harness: &Harness) {
     for (row, &(worker, abs_step, _)) in picks.iter().enumerate() {
         let steps = &reference.workers[worker];
         let context = format!("worker {worker} step {abs_step} of {}", steps.len());
-        if window.mask_future {
-            check_sequence(
-                &buffers,
-                row,
-                &steps[abs_step..],
-                window.future_steps,
-                &context,
-            );
+        if let Some(length) = length {
+            let steps = &steps[abs_step..];
+            // Up to the horizon, only an episode end may cut a sequence.
+            let complete = steps.len() >= length || steps.iter().any(|step| step.ended);
+            assert!(complete || length > config.horizon, "{context}");
+            check_sequence(&buffers, row, steps, length, &context);
             continue;
         }
         let step = &steps[abs_step].step;
@@ -75,7 +73,7 @@ fn check_sequence(out: &Buffers, row: usize, steps: &[Recorded], depth: usize, c
         .iter()
         .take(depth)
         .position(|step| step.ended)
-        .map_or(depth, |end| end + 1);
+        .map_or(depth.min(steps.len()), |end| end + 1);
     for offset in 0..=depth {
         let expected = match steps.get(offset) {
             Some(recorded) if offset < len => &recorded.step.observation,
@@ -98,15 +96,16 @@ fn check_sequence(out: &Buffers, row: usize, steps: &[Recorded], depth: usize, c
     }
 }
 
-fn run(config: &RingConfig, steps: usize, seed: u64) {
+fn run(config: &RingConfig, lengths: &[Option<usize>], steps: usize, seed: u64) {
     let mut harness = Harness::new(config.clone(), seed);
     for _ in 0..steps {
         harness.step();
-        check(&harness);
+        lengths.iter().for_each(|&length| check(&harness, length));
     }
 }
 
-fn for_each_ring(base: &RingConfig, steps: usize) {
+/// Checks rings of `base` through windows of all `lengths`, where `None` stands for transitions.
+fn for_each_ring(base: &RingConfig, lengths: &[Option<usize>], steps: usize) {
     for worker_capacity in [base.min_worker_capacity(), 48] {
         for seed in 0..4 {
             run(
@@ -114,6 +113,7 @@ fn for_each_ring(base: &RingConfig, steps: usize) {
                     worker_capacity,
                     ..base.clone()
                 },
+                lengths,
                 steps,
                 seed,
             );
@@ -126,10 +126,12 @@ fn transitions_match_the_uncompressed_reference() {
     for n_step in [1, 3, 5] {
         for_each_ring(
             &config(3, 1, false, n_step, None, StorageMode::LinkedRing),
+            &[None],
             300,
         );
         for_each_ring(
             &config(3, 1, false, n_step, None, StorageMode::ExplicitNext),
+            &[None],
             300,
         );
     }
@@ -141,7 +143,7 @@ fn compressed_frame_stacks_match_the_uncompressed_reference() {
         for pad_past in [PadPolicy::RepeatFirst, PadPolicy::Zero] {
             let mut config = config(3, 1, true, n_step, None, StorageMode::LinkedRing);
             config.window.pad_past = pad_past;
-            for_each_ring(&config, 300);
+            for_each_ring(&config, &[None], 300);
         }
     }
 }
@@ -151,15 +153,39 @@ fn sequences_match_the_reference() {
     for depth in [1, 2, 5] {
         for_each_ring(
             &config(3, 1, false, 1, Some(depth), StorageMode::LinkedRing),
+            &[Some(depth)],
             300,
         );
         for_each_ring(
             &config(3, 1, false, 1, Some(depth), StorageMode::ExplicitNext),
+            &[Some(depth)],
             300,
         );
         for_each_ring(
             &config(3, 1, true, 1, Some(depth), StorageMode::LinkedRing),
+            &[Some(depth)],
             300,
         );
+    }
+}
+
+/// Author: Claude (coding agent), for v0.2.
+///
+/// SPR- and BBF-style learners draw n-step transitions and sequences from one buffer. Every window
+/// must match the reference on the same ring: n-step sums stay cached per slot while sequences read
+/// single rewards and one-step successors. Lengths beyond the horizon also reach the newest step
+/// of a worker, where they must be masked just as at an episode end.
+#[test]
+fn transitions_and_sequences_of_any_length_share_a_ring() {
+    let lengths = [None, Some(1), Some(2), Some(4), Some(7), Some(60)];
+    for (n_step, horizon) in [(1, 1), (3, 3), (3, 5)] {
+        for (compress, storage_mode) in [
+            (false, StorageMode::LinkedRing),
+            (false, StorageMode::ExplicitNext),
+            (true, StorageMode::LinkedRing),
+        ] {
+            let config = config(3, 1, compress, n_step, Some(horizon), storage_mode);
+            for_each_ring(&config, &lengths, 200);
+        }
     }
 }
