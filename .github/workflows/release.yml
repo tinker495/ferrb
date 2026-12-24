@@ -1,0 +1,112 @@
+# Builds the wheels and the source distribution, tests them, and attaches them to a GitHub release
+# when a version tag is pushed. Run it by hand to check a commit before tagging it: nothing is
+# published then.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-aarch64, runner: macos-latest, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+      # The crate's `abi3-py311` feature makes this one wheel for Python 3.11 and later.
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          rust-toolchain: stable
+          args: --release --locked --out dist
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Test the wheel on the oldest and a newer Python
+        run: |
+          for python in 3.11 3.13; do
+            export UV_PYTHON="$python" UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv-$python"
+            uv sync --locked --no-install-project --group dev
+            uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps dist/*.whl
+            uv run --no-sync python -c "import ferrb; print(ferrb.__version__, ferrb.__file__)"
+            uv run --no-sync pytest
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build and import the source distribution
+        run: |
+          uv run --isolated --no-project --python 3.11 --with dist/*.tar.gz \
+            python -c "import ferrb; print(ferrb.__version__, ferrb.__file__)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub release
+    if: github.event_name == 'push'
+    needs: [wheel, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Check that the tag names the packaged version
+        run: ls dist/ferrb-"${GITHUB_REF_NAME#v}".tar.gz dist/ferrb-"${GITHUB_REF_NAME#v}"-*.whl
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  # To publish to PyPI as well, register this workflow there as a trusted publisher for an
+  # environment named "pypi", and enable this job.
+  #
+  # pypi:
+  #   name: PyPI
+  #   if: github.event_name == 'push'
+  #   needs: [wheel, sdist]
+  #   runs-on: ubuntu-latest
+  #   environment: pypi
+  #   permissions:
+  #     id-token: write
+  #   steps:
+  #     - uses: actions/download-artifact@v8
+  #       with:
+  #         pattern: dist-*
+  #         path: dist
+  #         merge-multiple: true
+  #     - uses: pypa/gh-action-pypi-publish@release/v1
