@@ -1,4 +1,6 @@
-# `ferrb` 구현 명세서 (Claude Code Handoff Spec)
+> 영문 정본: [docs/architecture.md](../architecture.md) — 내용이 다를 경우 영문 문서를 기준으로 합니다.
+
+# `ferrb` 구현 명세서
 
 ## 1. 프로젝트 정의 및 저장소 규칙
 
@@ -262,7 +264,7 @@ class PrioritizedReplayBuffer:
 
 ---
 
-## 5. Claude Code 작업 분해 (실행 순서)
+## 5. 작업 분해 (실행 순서)
 
 각 Task는 독립 커밋 + 테스트 통과를 완료 조건으로 삼아 순차 진행한다.
 

@@ -5,6 +5,9 @@ build-backend = "maturin"
 [project]
 name = "ferrb"
 description = "Rust replay buffers for reinforcement learning: n-step, frame stacking, prioritized and sequence sampling."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 dynamic = ["version"]
@@ -67,7 +70,7 @@ line-length = 100
 src = ["python"]
 target-version = "py311"
 # The specification is kept verbatim.
-extend-exclude = ["SPEC.md"]
+extend-exclude = ["docs/ko/SPEC.md"]
 
 [tool.ruff.lint]
 select = ["B", "E", "F", "I", "NPY", "RUF", "UP", "W"]

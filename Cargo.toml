@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 repository = "https://github.com/tinker495/ferrb"
+license = "MIT"
+readme = "README.md"
 
 [workspace.dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
