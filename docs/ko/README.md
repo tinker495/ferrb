@@ -100,7 +100,7 @@ buffer.update_priorities(batch["indexes"], td_errors)
 
 | 키 | `sample` | `sample_sequences` |
 | --- | --- | --- |
-| `obses` | `(B, *obs)`의 dict | `(B, K + 1, *obs)`의 dict |
+| `obses` | `(B, *obs)`의 dict | `(B, K + 1, *obs)`의 dict (`stack_frames=False`면 `(B, K + n_frames, H, W, C)`) |
 | `nxtobses` | `(B, *obs)`의 dict | – |
 | `actions` | `(B, *action)` | `(B, K, *action)` |
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |

@@ -148,7 +148,13 @@ class ReplayBuffer:
         """
 
     def sample_sequences(
-        self, batch_size: int, length: int, beta: float = 0.4, *, uniform: bool = False
+        self,
+        batch_size: int,
+        length: int,
+        beta: float = 0.4,
+        *,
+        uniform: bool = False,
+        stack_frames: bool = True,
     ) -> dict[str, Any]:
         """Draw sequences of ``length`` (K) consecutive steps, by the priority of the first.
 
@@ -157,9 +163,14 @@ class ReplayBuffer:
         and ``terminateds`` and ``filled`` as bool ``(B, K)``. ``weights`` and ``indexes`` are those
         of `sample`.
 
+        When ``stack_frames=False`` (requires ``compress_observations=True``), each compressed
+        image observation is returned as ``(B, K + n_frames, H, W, C)`` consecutive single frames
+        instead of ``(B, K + 1, H, W, C * n_frames)`` interleaved stacks. Non-stacked observations
+        keep shape ``(B, K + 1, *shape)``.
+
         Sequences end with their episode, and with the newest step of the worker if ``length``
         exceeds the ``horizon`` of the buffer. ``filled`` is ``False`` from there on, and the
-        remaining entries repeat the last step and the observation it led to.
+        remaining entries repeat the last step and the observation (or final frame) it led to.
         """
 
     def update_priorities(self, indexes: ArrayLike, priorities: ArrayLike) -> None:
@@ -177,6 +188,7 @@ class ReplayBuffer:
         sequence_length: int | None = None,
         beta: float = 0.4,
         uniform: bool = False,
+        stack_frames: bool = True,
         depth: int = 2,
         transform: None = None,
     ) -> Prefetcher[dict[str, Any]]: ...
@@ -188,6 +200,7 @@ class ReplayBuffer:
         sequence_length: int | None = None,
         beta: float = 0.4,
         uniform: bool = False,
+        stack_frames: bool = True,
         depth: int = 2,
         transform: Callable[[dict[str, Any]], _T],
     ) -> Prefetcher[_T]:
@@ -198,6 +211,8 @@ class ReplayBuffer:
         draws in between the calls of others, runs with the same seed may differ.
 
         Args:
+            stack_frames: Passed to `sample_sequences`; ``False`` requires both
+                ``sequence_length`` and ``compress_observations=True``.
             depth: Batches drawn ahead at most, the one in progress included.
             transform: Called in the thread with every batch, and its result is what the iterator
                 returns, e.g. ``jax.device_put``. Leave out ``indexes`` when the batch moves to a

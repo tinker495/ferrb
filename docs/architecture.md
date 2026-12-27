@@ -66,7 +66,7 @@ n-step results are computed once, when the window completes, so sampling only re
 Storage does not depend on what is sampled, so a single `ReplayBuffer` serves every use. Each call decides what it draws:
 
 - `sample` returns transitions with the cached n-step results.
-- `sample_sequences` returns `length` consecutive steps with the reward of each. The length may differ from call to call.
+- `sample_sequences` returns `length` consecutive steps with the reward of each. The length may differ from call to call. With `stack_frames=False` on a compressed buffer, each frame-stacked image column returns `length + n_frames` consecutive single frames instead of `length + 1` interleaved stacks.
 
 Both draw from the same ready slots, in proportion to the priorities if the buffer has any. `uniform=True` ignores them for one batch and thus returns neither weights nor indexes. `beta=0.0` is something else: it draws by priority and sets every weight to 1.
 

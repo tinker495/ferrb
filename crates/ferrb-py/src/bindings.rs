@@ -42,12 +42,20 @@ pub(crate) struct Request {
     rows: usize,
     /// `Some` asks for sequences of that many transitions.
     length: Option<usize>,
+    stack_frames: bool,
     beta: f64,
     uniform: bool,
 }
 
 impl Request {
-    fn new(batch_size: i64, length: Option<i64>, beta: f64, uniform: bool) -> PyResult<Self> {
+    fn new(
+        batch_size: i64,
+        length: Option<i64>,
+        beta: f64,
+        uniform: bool,
+        stack_frames: bool,
+        rebuilds_frames: bool,
+    ) -> PyResult<Self> {
         let at_least_one = |value, name| match count(value, name)? {
             0 => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
             value => Ok(value),
@@ -57,11 +65,25 @@ impl Request {
                 "beta must be finite and not negative, got {beta}"
             )));
         }
+        let length = length
+            .map(|length| at_least_one(length, "length"))
+            .transpose()?;
+        if !stack_frames {
+            if length.is_none() {
+                return Err(PyValueError::new_err(
+                    "stack_frames=False requires sequence_length",
+                ));
+            }
+            if !rebuilds_frames {
+                return Err(PyValueError::new_err(
+                    "stack_frames=False requires compress_observations=True",
+                ));
+            }
+        }
         Ok(Self {
             rows: at_least_one(batch_size, "batch_size")?,
-            length: length
-                .map(|length| at_least_one(length, "length"))
-                .transpose()?,
+            length,
+            stack_frames,
             beta,
             uniform,
         })
@@ -119,6 +141,7 @@ impl ReplayBuffer {
     fn kind(&self, request: &Request) -> BatchKind {
         BatchKind {
             length: request.length,
+            stack_frames: request.stack_frames,
             weighted: self.replay.config().priority.is_some() && !request.uniform,
         }
     }
@@ -126,7 +149,14 @@ impl ReplayBuffer {
     /// A pool of up to `slots` arrays per output, or of none if they are not to be reused.
     fn new_pool(&self, py: Python<'_>, kind: BatchKind, slots: usize) -> BatchPool {
         let slots = if self.reuse_pool { slots } else { 0 };
-        BatchPool::new(py, &self.observations, &self.action, kind, slots)
+        BatchPool::new(
+            py,
+            &self.observations,
+            &self.replay.config().observations,
+            &self.action,
+            kind,
+            slots,
+        )
     }
 
     /// Draws a batch into arrays of `pool`. `detach` releases the GIL whatever the size.
@@ -476,10 +506,20 @@ impl ReplayBuffer {
         beta: f64,
         uniform: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.draw_pooled(py, &Request::new(batch_size, None, beta, uniform)?)
+        self.draw_pooled(
+            py,
+            &Request::new(
+                batch_size,
+                None,
+                beta,
+                uniform,
+                true,
+                self.replay.rebuilds_frames(),
+            )?,
+        )
     }
 
-    #[pyo3(signature = (batch_size, length, beta = 0.4, *, uniform = false))]
+    #[pyo3(signature = (batch_size, length, beta = 0.4, *, uniform = false, stack_frames = true))]
     fn sample_sequences<'py>(
         &self,
         py: Python<'py>,
@@ -487,8 +527,19 @@ impl ReplayBuffer {
         length: i64,
         beta: f64,
         uniform: bool,
+        stack_frames: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.draw_pooled(py, &Request::new(batch_size, Some(length), beta, uniform)?)
+        self.draw_pooled(
+            py,
+            &Request::new(
+                batch_size,
+                Some(length),
+                beta,
+                uniform,
+                stack_frames,
+                self.replay.rebuilds_frames(),
+            )?,
+        )
     }
 
     fn update_priorities(
@@ -514,6 +565,7 @@ impl ReplayBuffer {
         sequence_length = None,
         beta = 0.4,
         uniform = false,
+        stack_frames = true,
         depth = 2,
         transform = None,
     ))]
@@ -524,11 +576,19 @@ impl ReplayBuffer {
         sequence_length: Option<i64>,
         beta: f64,
         uniform: bool,
+        stack_frames: bool,
         depth: i64,
         transform: Option<Py<PyAny>>,
     ) -> PyResult<Prefetcher> {
         let (py, buffer) = (slf.py(), slf.get());
-        let request = Request::new(batch_size, sequence_length, beta, uniform)?;
+        let request = Request::new(
+            batch_size,
+            sequence_length,
+            beta,
+            uniform,
+            stack_frames,
+            buffer.replay.rebuilds_frames(),
+        )?;
         let depth = match count(depth, "depth")? {
             0 => return Err(PyValueError::new_err("depth must be at least 1")),
             depth => depth,

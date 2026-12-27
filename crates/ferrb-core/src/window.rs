@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use crate::frames::FrameLayout;
 use crate::ring::{
     FLAG_BOUNDARY, FLAG_TERMINATED, ObservationColumn, RingStore, TARGET_BOUNDARY,
     TARGET_WORKER_TIP,
@@ -14,7 +15,8 @@ use crate::storage::ColumnStore;
 #[derive(Debug)]
 pub struct WindowRows<'a> {
     pub rows: usize,
-    /// One buffer per observation column: a stacked observation per row, or `length + 1` of them.
+    /// One buffer per observation column: a stacked observation per row, `length + 1` of them,
+    /// or `length + stack_len` single frames for `Outcome::FrameSequence`.
     pub observations: Vec<&'a mut [u8]>,
     pub actions: &'a mut [u8],
     pub rewards: &'a mut [f32],
@@ -36,16 +38,14 @@ pub enum Outcome<'a> {
         terminateds: &'a mut [bool],
         filled: &'a mut [bool],
     },
-}
-
-impl Outcome<'_> {
-    /// Transitions that a row spans from its slot on.
-    pub(crate) fn steps(&self) -> usize {
-        match self {
-            Self::Transition { .. } => 1,
-            Self::Sequence { length, .. } => *length,
-        }
-    }
+    /// Like `Sequence`, except frame-stacked observation columns hold `length + n_frames`
+    /// consecutive single frames instead of `length + 1` interleaved stacks. Past the final valid
+    /// step, the last real frame repeats.
+    FrameSequence {
+        length: usize,
+        terminateds: &'a mut [bool],
+        filled: &'a mut [bool],
+    },
 }
 
 /// Splits `buffer`, holding `rows` rows, after its first `count` rows.
@@ -84,6 +84,15 @@ impl<'a> WindowRows<'a> {
                 terminateds: take_rows(terminateds, rows, count),
                 filled: take_rows(filled, rows, count),
             },
+            Outcome::FrameSequence {
+                length,
+                terminateds,
+                filled,
+            } => Outcome::FrameSequence {
+                length: *length,
+                terminateds: take_rows(terminateds, rows, count),
+                filled: take_rows(filled, rows, count),
+            },
         };
         let first = WindowRows {
             rows: count,
@@ -112,7 +121,7 @@ impl RingStore {
         let rewards = select(out.rewards, rows, range.clone());
         // Frames of the stack being rebuilt; reused across rows.
         let mut frames = Vec::with_capacity(self.config.window.past_obs);
-        match &mut out.outcome {
+        let (length, stack_frames, terminateds, filled) = match &mut out.outcome {
             Outcome::Transition {
                 next_observations,
                 terminateds,
@@ -141,54 +150,90 @@ impl RingStore {
                     *reward = meta.nstep_reward;
                     *terminated = f32::from(meta.nstep_done);
                 }
+                return;
             }
             Outcome::Sequence {
                 length,
                 terminateds,
                 filled,
-            } => {
-                let length = *length;
-                let lengths: Vec<_> = slots
-                    .iter()
-                    .map(|&slot| self.filled_steps(slot as usize, length))
-                    .collect();
-                for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
-                    let bytes = column.bytes();
-                    let dst = select(buffer, rows, range.clone());
-                    let sequences = dst.chunks_exact_mut((length + 1) * bytes);
-                    for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
-                        for (step, dst) in dst.chunks_exact_mut(bytes).take(len).enumerate() {
-                            let slot = self.later(slot as usize, step);
-                            self.write_observation(column, slot, &mut frames, dst);
-                        }
-                        let last = self.later(slot as usize, len - 1);
-                        let after = len * bytes..(len + 1) * bytes;
-                        self.write_successor(
-                            column,
-                            last,
-                            self.step_target(last),
-                            &mut frames,
-                            &mut dst[after.clone()],
-                        );
-                        for padding in len + 1..=length {
-                            dst.copy_within(after.clone(), padding * bytes);
-                        }
+            } => (*length, true, terminateds, filled),
+            Outcome::FrameSequence {
+                length,
+                terminateds,
+                filled,
+            } => (*length, false, terminateds, filled),
+        };
+        let lengths: Vec<_> = slots
+            .iter()
+            .map(|&slot| self.filled_steps(slot as usize, length))
+            .collect();
+        for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
+            let dst = select(buffer, rows, range.clone());
+            if !stack_frames && let Some(layout) = column.stack {
+                debug_assert_eq!(layout.frames, self.config.window.past_obs);
+                let frame_bytes = column.rows.row_bytes();
+                let total_frames = length + layout.frames;
+                let sequences = dst.chunks_exact_mut(total_frames * frame_bytes);
+                for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
+                    let mut cursor = 0;
+                    for frame in self.stack_frames(column, slot as usize) {
+                        dst[cursor..cursor + frame_bytes].copy_from_slice(frame);
+                        cursor += frame_bytes;
+                    }
+                    for step in 1..len {
+                        let next = self.later(slot as usize, step);
+                        dst[cursor..cursor + frame_bytes]
+                            .copy_from_slice(column.rows.read_row(next));
+                        cursor += frame_bytes;
+                    }
+                    let last = self.later(slot as usize, len - 1);
+                    self.write_successor_frame(
+                        column,
+                        layout,
+                        last,
+                        self.step_target(last),
+                        &mut dst[cursor..cursor + frame_bytes],
+                    );
+                    let final_frame = cursor..cursor + frame_bytes;
+                    for padding in len + layout.frames..total_frames {
+                        dst.copy_within(final_frame.clone(), padding * frame_bytes);
                     }
                 }
-                let action_bytes = self.actions.row_bytes();
-                let terminateds = select(terminateds, rows, range.clone());
-                let filled = select(filled, rows, range);
-                for (row, (&slot, &len)) in slots.iter().zip(&lengths).enumerate() {
-                    for step in 0..length {
-                        let slot = self.later(slot as usize, step.min(len - 1));
-                        let at = row * length + step;
-                        actions[at * action_bytes..(at + 1) * action_bytes]
-                            .copy_from_slice(self.actions.read_row(slot));
-                        rewards[at] = self.reward(slot);
-                        terminateds[at] = self.meta[slot].flags & FLAG_TERMINATED != 0;
-                        filled[at] = step < len;
-                    }
+                continue;
+            }
+            let bytes = column.bytes();
+            let sequences = dst.chunks_exact_mut((length + 1) * bytes);
+            for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
+                for (step, dst) in dst.chunks_exact_mut(bytes).take(len).enumerate() {
+                    let slot = self.later(slot as usize, step);
+                    self.write_observation(column, slot, &mut frames, dst);
                 }
+                let last = self.later(slot as usize, len - 1);
+                let after = len * bytes..(len + 1) * bytes;
+                self.write_successor(
+                    column,
+                    last,
+                    self.step_target(last),
+                    &mut frames,
+                    &mut dst[after.clone()],
+                );
+                for padding in len + 1..=length {
+                    dst.copy_within(after.clone(), padding * bytes);
+                }
+            }
+        }
+        let action_bytes = self.actions.row_bytes();
+        let terminateds = select(terminateds, rows, range.clone());
+        let filled = select(filled, rows, range);
+        for (row, (&slot, &len)) in slots.iter().zip(&lengths).enumerate() {
+            for step in 0..length {
+                let slot = self.later(slot as usize, step.min(len - 1));
+                let at = row * length + step;
+                actions[at * action_bytes..(at + 1) * action_bytes]
+                    .copy_from_slice(self.actions.read_row(slot));
+                rewards[at] = self.reward(slot);
+                terminateds[at] = self.meta[slot].flags & FLAG_TERMINATED != 0;
+                filled[at] = step < len;
             }
         }
     }
@@ -285,6 +330,31 @@ impl RingStore {
                 Some(next) => dst.copy_from_slice(next.read_row(target as usize)),
                 None => self.write_observation(column, target as usize, frames, dst),
             },
+        }
+    }
+
+    /// Writes the newest frame of the observation that a window at `slot` ends on.
+    fn write_successor_frame(
+        &self,
+        column: &ObservationColumn,
+        layout: FrameLayout,
+        slot: usize,
+        target: u32,
+        dst: &mut [u8],
+    ) {
+        match target {
+            TARGET_WORKER_TIP => {
+                let worker = slot / self.config.worker_capacity;
+                layout.extract_newest(column.tip.read_row(worker), dst);
+            }
+            TARGET_BOUNDARY => {
+                let (row, _) = self.boundaries.lookup(slot);
+                dst.copy_from_slice(column.boundary.row(row));
+            }
+            target => {
+                debug_assert!(column.next.is_none());
+                dst.copy_from_slice(column.rows.read_row(target as usize));
+            }
         }
     }
 }

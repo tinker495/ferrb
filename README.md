@@ -101,7 +101,7 @@ The [type stubs](python/ferrb/__init__.pyi) document every argument. Batches are
 
 | Key | `sample` | `sample_sequences` |
 | --- | --- | --- |
-| `obses` | dict of `(B, *obs)` | dict of `(B, K + 1, *obs)` |
+| `obses` | dict of `(B, *obs)` | dict of `(B, K + 1, *obs)` (or `(B, K + n_frames, H, W, C)` with `stack_frames=False`) |
 | `nxtobses` | dict of `(B, *obs)` | – |
 | `actions` | `(B, *action)` | `(B, K, *action)` |
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |

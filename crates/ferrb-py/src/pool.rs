@@ -8,6 +8,7 @@ use std::slice;
 use std::sync::Arc;
 
 use ferrb_core::replay::{BatchRows, PriorityRows};
+use ferrb_core::schema::ColumnSpec;
 use ferrb_core::window::{self, WindowRows};
 use numpy::npyffi::flags::NPY_ARRAY_CARRAY;
 use numpy::prelude::*;
@@ -32,6 +33,8 @@ const KINDS: usize = 8;
 pub(crate) struct BatchKind {
     /// `Some` is for sequences of that many transitions.
     pub(crate) length: Option<usize>,
+    /// Whether frame-stacked image sequences are rebuilt into interleaved stacks.
+    pub(crate) stack_frames: bool,
     /// Drawn by priority, and thus with weights and indexes.
     pub(crate) weighted: bool,
 }
@@ -161,6 +164,7 @@ impl<T> Outputs<T> {
             Outcome::Sequence {
                 terminateds,
                 filled,
+                ..
             } => (&[][..], [Some(terminateds), Some(filled)]),
         };
         let priority = self.priority.iter();
@@ -174,8 +178,15 @@ impl<T> Outputs<T> {
 }
 
 enum Outcome<T> {
-    Transition { nxtobses: Vec<T>, terminateds: T },
-    Sequence { terminateds: T, filled: T },
+    Transition {
+        nxtobses: Vec<T>,
+        terminateds: T,
+    },
+    Sequence {
+        stack_frames: bool,
+        terminateds: T,
+        filled: T,
+    },
 }
 
 struct Priority<T> {
@@ -190,6 +201,7 @@ impl BatchPool {
     pub(crate) fn new(
         py: Python<'_>,
         observations: &[Column],
+        specs: &[ColumnSpec],
         action: &Column,
         kind: BatchKind,
         slots: usize,
@@ -216,10 +228,25 @@ impl BatchPool {
                 },
             ),
             Some(length) => (
-                stacked(&[length + 1]),
+                if kind.stack_frames {
+                    stacked(&[length + 1])
+                } else {
+                    observations
+                        .iter()
+                        .zip(specs)
+                        .map(|(column, spec)| {
+                            pool(
+                                column.dtype.bind(py),
+                                &[length + spec.stack_len()],
+                                &spec.shape,
+                            )
+                        })
+                        .collect()
+                },
                 column(&[length], action),
                 pool(&single, &[length], &[]),
                 Outcome::Sequence {
+                    stack_frames: kind.stack_frames,
                     terminateds: pool(&boolean, &[length], &[]),
                     filled: pool(&boolean, &[length], &[]),
                 },
@@ -268,9 +295,11 @@ impl BatchPool {
                         terminateds: take(terminateds)?,
                     },
                     Outcome::Sequence {
+                        stack_frames,
                         terminateds,
                         filled,
                     } => Outcome::Sequence {
+                        stack_frames: *stack_frames,
                         terminateds: take(terminateds)?,
                         filled: take(filled)?,
                     },
@@ -340,13 +369,27 @@ impl<'py> Batch<'py> {
                         terminateds: terminateds.elements(),
                     },
                     Outcome::Sequence {
+                        stack_frames,
                         terminateds,
                         filled,
-                    } => window::Outcome::Sequence {
-                        length: filled.0.shape()[1],
-                        terminateds: terminateds.elements(),
-                        filled: filled.elements(),
-                    },
+                    } => {
+                        let length = filled.0.shape()[1];
+                        let terminateds = terminateds.elements();
+                        let filled = filled.elements();
+                        if *stack_frames {
+                            window::Outcome::Sequence {
+                                length,
+                                terminateds,
+                                filled,
+                            }
+                        } else {
+                            window::Outcome::FrameSequence {
+                                length,
+                                terminateds,
+                                filled,
+                            }
+                        }
+                    }
                 },
             },
             priority: priority
@@ -392,6 +435,7 @@ impl<'py> Batch<'py> {
             Outcome::Sequence {
                 terminateds,
                 filled,
+                ..
             } => {
                 batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
                 batch.set_item(intern!(py, "filled"), filled.0)?;
