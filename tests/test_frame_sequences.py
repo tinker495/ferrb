@@ -123,10 +123,7 @@ def test_unstacked_sequences_match_stacked_bit_for_bit() -> None:
     """Every valid sliding window of `stack_frames=False` equals `stack_frames=True`."""
     length = 5
     n_frames = 4
-    kwargs: dict[str, Any] = {
-        "capacity": WORKERS * 40,
-        "observation_space": SPACE,
-        "action_shape": (2,),
+    options: dict[str, Any] = {
         "horizon": length,
         "action_dtype": "int64",
         "worker_size": WORKERS,
@@ -135,8 +132,8 @@ def test_unstacked_sequences_match_stacked_bit_for_bit() -> None:
         "n_frames": n_frames,
         "seed": 7,
     }
-    stacked_buf = ferrb.ReplayBuffer(**kwargs)
-    unstacked_buf = ferrb.ReplayBuffer(**kwargs)
+    stacked_buf = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
+    unstacked_buf = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
 
     # Identical trajectories and seeds ensure both buffers draw the same slots.
     workers_a = [_Worker(seed) for seed in range(WORKERS)]
@@ -181,18 +178,16 @@ def test_unstacked_sequences_multi_image_rgb_and_pool_isolation() -> None:
         "state": (3,),
     }
     rng = np.random.default_rng(123)
-    raw = {
-        "actor_pixels": rng.integers(256, size=(40, 6, 5, 1), dtype=np.uint8),
-        "critic_pixels": rng.integers(256, size=(40, 8, 8, 3), dtype=np.uint8),
-        "state": rng.standard_normal((40, 3), dtype=np.float32),
-    }
+    actor_frames = rng.integers(256, size=(40, 6, 5, 1), dtype=np.uint8)
+    critic_frames = rng.integers(256, size=(40, 8, 8, 3), dtype=np.uint8)
+    states = rng.standard_normal((40, 3), dtype=np.float32)
 
     def obs_at(t: int) -> dict[str, np.ndarray]:
         idx = [max(t - k, 0) for k in (3, 2, 1, 0)]
         return {
-            "actor_pixels": np.concatenate([raw["actor_pixels"][i] for i in idx], axis=-1),
-            "critic_pixels": np.concatenate([raw["critic_pixels"][i] for i in idx], axis=-1),
-            "state": raw["state"][t],
+            "actor_pixels": np.concatenate([actor_frames[i] for i in idx], axis=-1),
+            "critic_pixels": np.concatenate([critic_frames[i] for i in idx], axis=-1),
+            "state": states[t],
         }
 
     buffer = ferrb.ReplayBuffer(
@@ -230,17 +225,14 @@ def test_prefetch_unstacked_sequences() -> None:
     """Prefetching with `stack_frames=False` matches direct `sample_sequences`."""
     length = 4
     n_frames = 4
-    kwargs: dict[str, Any] = {
-        "capacity": 64,
-        "observation_space": {"pixels": (8, 8, 4)},
-        "action_shape": (1,),
+    options: dict[str, Any] = {
         "horizon": length,
         "compress_observations": True,
         "n_frames": n_frames,
         "seed": 42,
     }
-    direct = ferrb.ReplayBuffer(**kwargs)
-    prefetched = ferrb.ReplayBuffer(**kwargs)
+    direct = ferrb.ReplayBuffer(64, {"pixels": (8, 8, 4)}, (1,), **options)
+    prefetched = ferrb.ReplayBuffer(64, {"pixels": (8, 8, 4)}, (1,), **options)
     rng = np.random.default_rng(0)
     frames = rng.integers(256, size=(30, 8, 8, 1), dtype=np.uint8)
     for t in range(29):
