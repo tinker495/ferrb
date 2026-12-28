@@ -23,8 +23,10 @@ SPACE: dict[str, tuple[int, ...]] = {"unified_pixels": (84, 84, 4), "unified_ram
 class _Frames(gym.Env[np.ndarray, np.int64]):
     """An endless stream of random 84x84 frames."""
 
-    observation_space = gym.spaces.Box(0, 255, (84, 84, 1), np.uint8)
     action_space = gym.spaces.Discrete(1)
+
+    def __init__(self) -> None:
+        self.observation_space = gym.spaces.Box(0, 255, (84, 84, 1), np.uint8)
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
