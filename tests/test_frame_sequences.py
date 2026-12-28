@@ -119,8 +119,8 @@ def _reconstruct_stack(frames: np.ndarray, offset: int, n_frames: int) -> np.nda
     return np.transpose(window, (1, 2, 0, 3)).reshape(height, width, n_frames * channels)
 
 
-def test_unstacked_sequences_match_stacked_bit_for_bit() -> None:
-    """Every valid sliding window of `stack_frames=False` equals `stack_frames=True`."""
+def test_unstacked_sequences_match_worker_history_bit_for_bit() -> None:
+    """Every valid sliding window of `stack_frames=False` matches the recorded rollout."""
     length = 5
     n_frames = 4
     options: dict[str, Any] = {
@@ -132,40 +132,51 @@ def test_unstacked_sequences_match_stacked_bit_for_bit() -> None:
         "n_frames": n_frames,
         "seed": 7,
     }
-    stacked_buf = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
-    unstacked_buf = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
+    buffer_a = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
+    buffer_b = ferrb.ReplayBuffer(WORKERS * 40, SPACE, (2,), **options)
 
-    # Identical trajectories and seeds ensure both buffers draw the same slots.
     workers_a = [_Worker(seed) for seed in range(WORKERS)]
     workers_b = [_Worker(seed) for seed in range(WORKERS)]
     for _, _ in zip(
-        _rollout(stacked_buf, workers_a, 150),
-        _rollout(unstacked_buf, workers_b, 150),
+        _rollout(buffer_a, workers_a, 150),
+        _rollout(buffer_b, workers_b, 150),
         strict=True,
     ):
-        if not len(stacked_buf):
+        if not len(buffer_a):
             continue
-        stacked = stacked_buf.sample_sequences(8, length, beta=0.4)
-        unstacked = unstacked_buf.sample_sequences(8, length, beta=0.4, stack_frames=False)
+        batch_a = buffer_a.sample_sequences(8, length, beta=0.4, stack_frames=False)
+        batch_b = buffer_b.sample_sequences(8, length, beta=0.4, stack_frames=False)
 
-        assert unstacked["obses"]["unified_pixels"].shape == (8, length + n_frames, 84, 84, 1)
-        assert unstacked["obses"]["unified_ram"].shape == (8, length + 1, 2)
+        assert batch_a["obses"]["unified_pixels"].shape == (8, length + n_frames, 84, 84, 1)
+        assert batch_a["obses"]["unified_ram"].shape == (8, length + 1, 2)
         np.testing.assert_array_equal(
-            unstacked["obses"]["unified_ram"], stacked["obses"]["unified_ram"]
+            batch_a["obses"]["unified_pixels"], batch_b["obses"]["unified_pixels"]
+        )
+        np.testing.assert_array_equal(
+            batch_a["obses"]["unified_ram"], batch_b["obses"]["unified_ram"]
         )
         for key in ("actions", "rewards", "terminateds", "filled", "weights", "indexes"):
-            np.testing.assert_array_equal(unstacked[key], stacked[key])
+            np.testing.assert_array_equal(batch_a[key], batch_b[key])
 
-        frames = unstacked["obses"]["unified_pixels"]
-        expected = stacked["obses"]["unified_pixels"]
+        frames = batch_a["obses"]["unified_pixels"]
+        ram = batch_a["obses"]["unified_ram"]
         for row in range(8):
-            real = int(unstacked["filled"][row].sum())
-            for step in range(real + 1):
+            w, first = batch_a["actions"][row, 0]
+            steps = workers_a[w].history[first : first + length]
+            ends = [k + 1 for k, step in enumerate(steps) if step.terminated or step.truncated]
+            real = min([*ends, length])
+            assert int(batch_a["filled"][row].sum()) == real
+            for step in range(real):
                 rebuilt = _reconstruct_stack(frames[row], step, n_frames)
-                np.testing.assert_array_equal(rebuilt, expected[row, step])
+                np.testing.assert_array_equal(rebuilt, steps[step].observation)
+                np.testing.assert_array_equal(ram[row, step], [w, first + step])
+            rebuilt_end = _reconstruct_stack(frames[row], real, n_frames)
+            np.testing.assert_array_equal(rebuilt_end, steps[real - 1].next_observation)
             final_frame = frames[row, real + n_frames - 1]
             for padding in range(real + n_frames, length + n_frames):
                 np.testing.assert_array_equal(frames[row, padding], final_frame)
+            for padding in range(real, length + 1):
+                np.testing.assert_array_equal(ram[row, padding], [w, first + real])
 
 
 def test_unstacked_sequences_multi_image_rgb_and_pool_isolation() -> None:
