@@ -21,6 +21,8 @@ use crate::prefetch::{Job, Prefetcher};
 
 /// From this many rows on, the work outweighs handing the GIL over and back.
 const DETACH_ROWS: usize = 64;
+/// A small batch can still copy a long series of large images.
+const DETACH_BYTES: usize = 256 << 10;
 /// Every batch visits every shard, so more of them stop paying off.
 const DEFAULT_SHARDS: usize = 16;
 
@@ -162,7 +164,7 @@ impl ReplayBuffer {
         )
     }
 
-    /// Prefetched stacked batches always detach. Series never interleave frame stacks.
+    /// Background draws always detach. Direct draws also account for the work per row.
     pub(crate) fn draw<'py>(
         &self,
         py: Python<'py>,
@@ -178,9 +180,13 @@ impl ReplayBuffer {
         } = request;
         let mut batch = pool.take(py, rows, &self.memory)?;
         let output = batch.as_rows();
-        let sampled = if rows >= DETACH_ROWS
-            || (!request.series && (detach || self.replay.rebuilds_frames()))
-        {
+        let detach = detach
+            || rows >= DETACH_ROWS
+            || match output.window.series_bytes() {
+                Some(bytes) => bytes >= DETACH_BYTES,
+                None => self.replay.rebuilds_frames(),
+            };
+        let sampled = if detach {
             py.detach(|| self.replay.sample(beta, uniform, output))
         } else {
             self.replay.sample(beta, uniform, output)
@@ -193,6 +199,25 @@ impl ReplayBuffer {
         let kind = self.kind(request);
         let pool = self.pools.get(kind, || self.new_pool(py, kind, pool::KEPT));
         self.draw(py, &pool, request, false)
+    }
+
+    fn start_prefetch(
+        slf: &Bound<'_, Self>,
+        request: Request,
+        depth: i64,
+        transform: Option<Py<PyAny>>,
+    ) -> PyResult<Prefetcher> {
+        let (py, buffer) = (slf.py(), slf.get());
+        let depth = at_least_one(depth, "depth")?;
+        check_callable(py, "transform", transform.as_ref())?;
+        let job = Job {
+            buffer: slf.clone().unbind(),
+            // Allow for the current and previous batches in addition to those queued.
+            pool: buffer.new_pool(py, buffer.kind(&request), depth.saturating_add(2)),
+            request,
+            transform,
+        };
+        Prefetcher::start(py, job, depth)
     }
 
     fn observation_rows<'py>(
@@ -592,22 +617,8 @@ impl ReplayBuffer {
         depth: i64,
         transform: Option<Py<PyAny>>,
     ) -> PyResult<Prefetcher> {
-        let (py, buffer) = (slf.py(), slf.get());
         let request = Request::new(batch_size, sequence_length, beta, uniform)?;
-        let depth = match count(depth, "depth")? {
-            0 => return Err(PyValueError::new_err("depth must be at least 1")),
-            depth => depth,
-        };
-        check_callable(py, "transform", transform.as_ref())?;
-        let job = Job {
-            buffer: slf.clone().unbind(),
-            // On top of the batches drawn ahead, a loop holds the one it works on, and for a
-            // moment the one before.
-            pool: buffer.new_pool(py, buffer.kind(&request), depth.saturating_add(2)),
-            request,
-            transform,
-        };
-        Prefetcher::start(py, job, depth)
+        Self::start_prefetch(slf, request, depth, transform)
     }
 
     #[pyo3(signature = (
@@ -629,19 +640,8 @@ impl ReplayBuffer {
         depth: i64,
         transform: Option<Py<PyAny>>,
     ) -> PyResult<Prefetcher> {
-        let (py, buffer) = (slf.py(), slf.get());
         let request = Request::series(batch_size, sequence_length, beta, uniform)?;
-        let depth = at_least_one(depth, "depth")?;
-        check_callable(py, "transform", transform.as_ref())?;
-        let job = Job {
-            buffer: slf.clone().unbind(),
-            // On top of the batches drawn ahead, a loop holds the one it works on, and for a
-            // moment the one before.
-            pool: buffer.new_pool(py, buffer.kind(&request), depth.saturating_add(2)),
-            request,
-            transform,
-        };
-        Prefetcher::start(py, job, depth)
+        Self::start_prefetch(slf, request, depth, transform)
     }
 }
 

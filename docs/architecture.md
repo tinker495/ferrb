@@ -142,16 +142,13 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 
 - `add` and `update_priorities` release the GIL from 64 rows on. For less, handing it over costs more than the work.
 - `sample` and `sample_sequences` release it from 64 rows on, and for any batch that rebuilds frame stacks.
-- Series draws release it from 64 rows on because they copy individual frames without interleaving stacks.
-- `Prefetcher` releases it whenever it waits, in its own thread and in the caller's.
+- `sample_series` releases it for at least 64 rows or at least 256 KiB of observation output across all columns.
+- Both `prefetch` and `prefetch_series` always release it during the core draw. `Prefetcher` also releases it whenever it waits, in its own thread and in the caller's.
 - No call acquires or releases the GIL while it holds a shard lock, so the two cannot deadlock.
 
 ### Parallel gathering
 
-Sampling uses `rayon` when both conditions hold:
-
-- the batch has at least 512 rows, or it rebuilds frame stacks;
-- its actual output observations fill at least two tasks of 1 MiB each. Copying less takes no longer than waking a thread.
+Series draws and draws that rebuild frame stacks can use `rayon` at any row count once their actual observation output reaches 2 MiB. Other draws also require at least 512 rows. The sampler budgets at least 1 MiB of observation output per task and keeps the same seeded chunks regardless of thread count.
 
 ### `BatchPool`
 

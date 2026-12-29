@@ -15,7 +15,7 @@ use crate::schema::{ColumnSpec, SeriesSpec, StorageMode, WindowSpec};
 use crate::shard::{Shard, SlotIndex};
 use crate::window::WindowRows;
 
-/// Batches from this size on may be gathered in parallel, as may all that rebuild frame stacks.
+/// Minimum rows for ordinary draws. Series and stack reconstruction use the byte gate alone.
 const PARALLEL_BATCH: usize = 512;
 /// Output that makes a parallel task worth it: copying less takes no longer than waking a thread.
 const TASK_BYTES: usize = 1 << 20;
@@ -422,13 +422,8 @@ impl Replay {
         // but decide whether to use threads from the bytes we will actually copy.
         let outcome = &out.window.outcome;
         let row_bytes = self.observation_bytes * (outcome.steps() + 1);
-        let compact = outcome.compact();
-        let output_bytes = if compact {
-            let columns = &out.window.observations;
-            columns.iter().map(|column| column.len()).sum()
-        } else {
-            batch_size * row_bytes
-        };
+        let series_bytes = out.window.series_bytes();
+        let output_bytes = series_bytes.unwrap_or(batch_size * row_bytes);
         let summaries: Vec<_> = self.shards.iter().map(Shard::summary).collect();
         if summaries.iter().all(|summary| summary.ready_count == 0) {
             return Err(EmptyReplay);
@@ -468,7 +463,9 @@ impl Replay {
             })
             .collect();
         let tasks = output_bytes / TASK_BYTES;
-        if tasks > 1 && (batch_size >= PARALLEL_BATCH || (!compact && self.rebuilds_frames())) {
+        if tasks > 1
+            && (series_bytes.is_some() || batch_size >= PARALLEL_BATCH || self.rebuilds_frames())
+        {
             // No task holds a lock while it waits for others, so a waiting writer cannot
             // deadlock with them.
             let task_chunks = chunks.len().div_ceil(tasks);

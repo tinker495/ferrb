@@ -1,9 +1,10 @@
-"""Author: Codex. Series must preserve the seeded draw and every observable window."""
+"""Author: ksjung (tinker495). Series must preserve the seeded draw and every observable window."""
 
 from typing import Any, Literal
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 import ferrb
 
@@ -18,6 +19,7 @@ def populated(
     *,
     compress: bool = True,
     size: int = 2,
+    history: list[NDArray[np.uint8]] | None = None,
 ) -> ferrb.ReplayBuffer:
     """Two workers, RGB stacks, a vector and distinct priorities, with several ring wraps."""
     capacity = max(23, frames + steps + 4)
@@ -36,13 +38,15 @@ def populated(
     )
     rng = np.random.default_rng(147)
     shape = (2, size, 2, 3)
-    pixels = np.repeat(rng.integers(256, size=shape, dtype=np.uint8), frames, axis=-1)
+    pixels = np.tile(rng.integers(256, size=shape, dtype=np.uint8), (1, 1, 1, frames))
     for t in range(capacity + 34):
         # Long uninterrupted histories reach the u8 depth limit before the final boundary.
         end = t % 13 == 11 if frames < 255 else t == capacity + 30
         successor = np.concatenate(
             (pixels[..., 3:], rng.integers(256, size=shape, dtype=np.uint8)), axis=-1
         )
+        if history is not None:
+            history.append(np.stack((pixels, successor)))
         buffer.add(
             {"pixels": pixels, "state": [[0, t], [1, t]]},
             [[0, t], [1, t]],
@@ -54,7 +58,7 @@ def populated(
         )
         pixels = successor
         if end:
-            pixels = np.repeat(rng.integers(256, size=shape, dtype=np.uint8), frames, axis=-1)
+            pixels = np.tile(rng.integers(256, size=shape, dtype=np.uint8), (1, 1, 1, frames))
     return buffer
 
 
@@ -116,7 +120,7 @@ def check_draw(
 @pytest.mark.parametrize("steps", [1, 2, 3, 4, 10])
 @pytest.mark.parametrize("frames", [1, 3, 4, 255])
 def test_series_parity(storage: Storage, steps: int, frames: int) -> None:
-    """Author: Codex. Compare all endpoints and labels under PER and its uniform override."""
+    """Author: ksjung (tinker495). Compare endpoints and labels for PER and uniform draws."""
     plain, series = (populated(frames, steps, storage) for _ in range(2))
     start = 1 if storage == "linked_ring" and steps == 1 else frames
     for uniform in (False, True):
@@ -125,14 +129,23 @@ def test_series_parity(storage: Storage, steps: int, frames: int) -> None:
 
 
 def test_rng_chunk_partition() -> None:
-    """Author: Codex. Large columns cross chunk boundaries differently in the two layouts."""
+    """Author: ksjung (tinker495). Changing layout must preserve the seeded chunk partition."""
     plain, series = (populated(steps=1, size=1024) for _ in range(2))
     for length in (None, 5):
         check_draw(plain, series, 4, 1, length, False)
 
 
+@pytest.mark.parametrize("uniform", [False, True])
+def test_parallel_series_parity(uniform: bool) -> None:
+    """Author: ksjung (tinker495). Check seeded parity above the two-task Rayon threshold."""
+    # Even a transition copies 1024 * 5 * 96 * 2 * 3 bytes of pixels.
+    plain, series = (populated(steps=1, size=96) for _ in range(2))
+    for length in (None, 5):
+        check_draw(plain, series, 4, 1, length, uniform, rows=1024)
+
+
 def test_plain_images_and_vectors() -> None:
-    """Author: Codex. Whole images and vectors each count as a single entry without compression."""
+    """Author: ksjung (tinker495). Uncompressed images and vectors each occupy one entry."""
     plain, series = (populated(compress=False) for _ in range(2))
     for length in (None, 5):
         check_draw(plain, series, 1, 1, length, False)
@@ -146,7 +159,7 @@ def test_plain_images_and_vectors() -> None:
 
 @pytest.mark.parametrize("storage", ["linked_ring", "explicit_next"])
 def test_early_truncation_has_two_static_stacks(storage: Storage) -> None:
-    """Author: Codex. A short three-step transition keeps its full, bootstrappable successor."""
+    """Author: ksjung (tinker495). Truncated returns keep the complete successor stack."""
     buffer = ferrb.ReplayBuffer(
         12,
         {"pixels": (1, 1, 4)},
@@ -166,25 +179,103 @@ def test_early_truncation_has_two_static_stacks(storage: Storage) -> None:
     assert batch["rewards"].item() == 3
 
 
+def check_pooled_pixels(
+    batch: Batch,
+    history: NDArray[np.uint8],
+    rows: int,
+    length: int | None,
+    uniform: bool,
+    *,
+    series: bool,
+) -> None:
+    """Use worker and time from each action so prefetch timing cannot affect the oracle."""
+    assert ("obs_series" in batch) == series
+    assert ("obses" in batch) != series
+    assert ("indexes" in batch) == ("weights" in batch) == (not uniform)
+    assert batch["actions"].shape == ((rows, 2) if length is None else (rows, length, 2))
+    worker, time = np.moveaxis(batch["actions"].astype(int), -1, 0)
+    if length is None:
+        current = history[time, 0, worker]
+        # Three-step returns stop at the first episode end, at step 11 modulo 13.
+        last = time + np.minimum(2, (11 - time) % 13)
+        final = history[last, 1, worker]
+        state = np.stack((worker, time), axis=1).astype(np.float32)
+        successor = np.stack((worker, last + 1), axis=1).astype(np.float32)
+        if series:
+            np.testing.assert_array_equal(
+                batch["obs_series"]["state"], np.stack((state, successor), axis=1), strict=True
+            )
+            pair = np.stack((current, final), axis=1)
+            expected = pair.reshape(rows, 2, 2, 2, 4, 3).transpose(0, 1, 4, 2, 3, 5)
+            np.testing.assert_array_equal(
+                batch["obs_series"]["pixels"], expected.reshape(rows, 8, 2, 2, 3), strict=True
+            )
+        else:
+            np.testing.assert_array_equal(batch["obses"]["state"], state, strict=True)
+            np.testing.assert_array_equal(batch["nxtobses"]["state"], successor, strict=True)
+            np.testing.assert_array_equal(batch["obses"]["pixels"], current, strict=True)
+            np.testing.assert_array_equal(batch["nxtobses"]["pixels"], final, strict=True)
+    else:
+        first = history[time[:, 0], 0, worker[:, 0]]
+        successors = history[time, 1, worker]
+        states = np.concatenate((time[:, :1], time + 1), axis=1)
+        workers = np.broadcast_to(worker[:, :1], states.shape)
+        key = "obs_series" if series else "obses"
+        np.testing.assert_array_equal(
+            batch[key]["state"],
+            np.stack((workers, states), axis=-1).astype(np.float32),
+            strict=True,
+        )
+        if series:
+            initial = first.reshape(rows, 2, 2, 4, 3).transpose(0, 3, 1, 2, 4)
+            frames = np.concatenate((initial, successors[..., -3:]), axis=1)
+            np.testing.assert_array_equal(batch["obs_series"]["pixels"], frames, strict=True)
+        else:
+            stacks = np.concatenate((first[:, None], successors), axis=1)
+            np.testing.assert_array_equal(batch["obses"]["pixels"], stacks, strict=True)
+
+
 def test_pool_separates_layouts_and_protects_views() -> None:
-    """Author: Codex. Alternate all layouts with matching keys and retain a view across eviction."""
-    buffer = populated()
+    """Author: ksjung (tinker495). Mix direct and queued layouts while retaining a live view."""
+    recorded: list[NDArray[np.uint8]] = []
+    buffer = populated(history=recorded)
+    history = np.stack(recorded)
     view = buffer.sample_series(8)["obs_series"]["pixels"][:, 1:]
     saved = view.copy()
-    for length in (1, 3, 1, 7, 5, 3):
-        assert buffer.sample(8)["obses"]["pixels"].shape == (8, 2, 2, 12)
-        assert buffer.sample_series(8)["obs_series"]["pixels"].shape == (8, 8, 2, 2, 3)
-        stacked = buffer.sample_sequences(8, length)
-        compact = buffer.sample_series(8, sequence_length=length)
-        assert stacked["obses"]["pixels"].shape == (8, length + 1, 2, 2, 12)
-        assert compact["obs_series"]["pixels"].shape == (8, length + 4, 2, 2, 3)
+    with buffer.prefetch_series(8, sequence_length=3, depth=2) as batches:
+        for length in (1, 3, 1, 7, 5, 3):
+            for uniform in (False, True):
+                for rows in (8, 13, 8):
+                    check_pooled_pixels(
+                        buffer.sample(rows, uniform=uniform),
+                        history,
+                        rows,
+                        None,
+                        uniform,
+                        series=False,
+                    )
+                    check_pooled_pixels(
+                        buffer.sample_series(rows, uniform=uniform),
+                        history,
+                        rows,
+                        None,
+                        uniform,
+                        series=True,
+                    )
+                    stacked = buffer.sample_sequences(rows, length, uniform=uniform)
+                    assert stacked["obses"]["pixels"].shape == (rows, length + 1, 2, 2, 12)
+                    check_pooled_pixels(stacked, history, rows, length, uniform, series=False)
+                    compact = buffer.sample_series(rows, sequence_length=length, uniform=uniform)
+                    assert compact["obs_series"]["pixels"].shape == (rows, length + 4, 2, 2, 3)
+                    check_pooled_pixels(compact, history, rows, length, uniform, series=True)
+                    check_pooled_pixels(next(batches), history, 8, 3, False, series=True)
     np.testing.assert_array_equal(view, saved)
 
 
 @pytest.mark.parametrize("length", [None, 1, 5])
 @pytest.mark.parametrize("uniform", [False, True])
 def test_prefetch_series(length: int | None, uniform: bool) -> None:
-    """Author: Codex. A single consumer gets the same transformed draws in queue order."""
+    """Author: ksjung (tinker495). Transformed draws arrive in the original queue order."""
     direct, background = populated(), populated()
 
     def transform(batch: Batch) -> tuple[str, Batch]:
@@ -201,7 +292,7 @@ def test_prefetch_series(length: int | None, uniform: bool) -> None:
 
 
 def test_series_validation_and_errors() -> None:
-    """Author: Codex. Name invalid arguments synchronously and deliver thread failures on next."""
+    """Author: ksjung (tinker495). Validate before starting and surface errors on next."""
     buffer = ferrb.ReplayBuffer(8, {"x": (1,)}, (1,))
     for length in (0, -1):
         with pytest.raises(ValueError, match="sequence_length"):

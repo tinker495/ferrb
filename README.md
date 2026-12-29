@@ -137,6 +137,8 @@ for key, entries in batch["obs_series"].items():
     successor = entries[:, start : start + window]
 ```
 
+Both `current` and `successor` keep the window axis. For vectors their shape is `(B, 1, *shape)`. Use `current[:, 0]` to get `(B, *shape)`.
+
 For sequences, pass the same `sequence_length=K` to both calls. Frame windows advance one entry per step. After the last successor, the final frame repeats. To reproduce padded stacks for row `b` at step `t`, start at `min(t, int(batch["filled"][b].sum()))`. To restore the channel-stacked image, move the frame axis just before the channel axis and merge the two.
 
 `prefetch_series` accepts `sequence_length`, `beta`, `uniform`, `depth` and `transform` as keyword arguments. Use it in a `with` block just like `prefetch`.

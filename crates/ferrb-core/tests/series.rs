@@ -1,4 +1,4 @@
-//! Authors: Antigravity and Codex. Exercise series layouts against independent recorded steps.
+//! Authors: Antigravity and ksjung (tinker495). Exercise series layouts against independent recorded steps.
 //!
 //! Verifies that gathering compressed image sequences as `length + n_frames` consecutive single
 //! frames matches the uncompressed reference stacks bit for bit across episode boundaries,
@@ -6,9 +6,9 @@
 
 mod common;
 
-use common::{FRAMES, Harness, PIXELS, Recorded, Streams, config, world};
+use common::{Buffers, FRAMES, Harness, PIXELS, Recorded, Streams, config, world};
 use ferrb_core::replay::{BatchRows, Replay};
-use ferrb_core::ring::RingConfig;
+use ferrb_core::ring::{RingConfig, StepBatch};
 use ferrb_core::schema::{ColumnSpec, PadPolicy, StorageMode};
 use ferrb_core::window::{Outcome, WindowRows};
 
@@ -206,7 +206,7 @@ fn unstacked_frame_sequences_match_the_reference() {
     }
 }
 
-/// Author: Codex. Compare both compact transition endpoints to the uncompressed history,
+/// Author: ksjung (tinker495). Compare both compact transition endpoints to the uncompressed history,
 /// including early boundaries, masked workers, skipped frames and disjoint n-step stacks.
 #[test]
 fn compact_transitions_preserve_both_endpoints() {
@@ -285,7 +285,7 @@ fn check_transitions(harness: &Harness) {
     }
 }
 
-/// Author: Codex. Exercise the parallel path with over two MiB of compact observations.
+/// Author: ksjung (tinker495). Exercise the parallel path with over two MiB of compact observations.
 /// Changing the number of gather threads must leave each worker's pixels and labels intact.
 #[test]
 fn compact_sequences_are_independent_of_thread_count() {
@@ -317,7 +317,7 @@ fn compact_sequences_are_independent_of_thread_count() {
     assert!(draw(1) == draw(3));
 }
 
-/// Author: Codex. A full u8 history must stay full when the next step wraps the ring.
+/// Author: ksjung (tinker495). A full u8 history must stay full when the next step wraps the ring.
 #[test]
 fn maximum_stack_depth_saturates() {
     let mut cfg = world::config(1, 1, 260, None);
@@ -337,7 +337,7 @@ fn maximum_stack_depth_saturates() {
         replay
             .add(
                 0,
-                &ferrb_core::ring::StepBatch {
+                &StepBatch {
                     observations: &[&current],
                     actions: &step.to_le_bytes(),
                     rewards: &[0.0],
@@ -367,6 +367,200 @@ fn maximum_stack_depth_saturates() {
         let first = out.action(3 * row) - 254;
         for (index, &value) in frames.iter().enumerate() {
             assert_eq!(value, (first + index as i64) as u8);
+        }
+    }
+}
+
+/// Author: ksjung (tinker495). Compressed explicit successors must preserve readiness and
+/// both stacked layouts even when the next insertion retires a frame at minimum capacity.
+#[test]
+fn compressed_explicit_next_matches_recorded_steps() {
+    for pad in [PadPolicy::RepeatFirst, PadPolicy::Zero] {
+        for (n_step, horizon) in [(1, 1), (3, 5)] {
+            let mut cfg = config(3, 1, true, n_step, Some(horizon), StorageMode::ExplicitNext);
+            cfg.window.pad_past = pad;
+            cfg.worker_capacity = cfg.min_worker_capacity();
+            let mut harness = Harness::new(cfg, 37);
+            for _ in 0..160 {
+                harness.step();
+                let ring = &harness.ring;
+                let reference = &harness.streams.reference;
+                let mut ready = 0;
+                for (worker, step, slot) in harness.held() {
+                    let expected = reference.is_ready(worker, step);
+                    assert_eq!(ring.is_ready(slot), expected, "worker {worker} step {step}");
+                    if expected {
+                        ready += 1;
+                        check_stacked(&harness, worker, step, slot as u32);
+                    }
+                }
+                assert_eq!(ring.ready_count(), ready);
+            }
+        }
+    }
+}
+
+fn check_stacked(harness: &Harness, worker: usize, step: usize, slot: u32) {
+    let reference = &harness.streams.reference;
+    let cfg = &reference.config;
+    let history = &reference.workers[worker];
+    let window = reference.window(worker, step);
+    let mut transition = Buffers::new(1, &cfg.observations, &cfg.action, None);
+    harness
+        .ring
+        .gather(&[slot], &mut transition.window_rows(), 0);
+    assert_eq!(transition.observations, history[step].step.observation);
+    assert_eq!(
+        transition.next_observations,
+        history[window.last].step.next_observation
+    );
+    assert_eq!(transition.action(0), history[step].step.action);
+    assert_eq!(transition.rewards[0], window.reward as f32);
+    assert_eq!(transition.terminateds[0], f32::from(u8::from(window.done)));
+
+    let length = cfg.horizon + 2;
+    let mut sequence = Buffers::new(1, &cfg.observations, &cfg.action, Some(length));
+    harness.ring.gather(&[slot], &mut sequence.window_rows(), 0);
+    let mut last = step;
+    for i in 0..length {
+        let filled = i == 0 || (!history[last].ended && last + 1 < history.len());
+        if filled && i > 0 {
+            last += 1;
+        }
+        let recorded = &history[last].step;
+        assert_eq!(sequence.filled[i], filled);
+        assert_eq!(sequence.action(i), recorded.action);
+        assert_eq!(sequence.rewards[i], recorded.reward as f32);
+        assert_eq!(sequence.sequence_terminateds[i], recorded.terminated);
+        for (column, next) in sequence.observations.iter().zip(&recorded.next_observation) {
+            let start = (i + 1) * next.len();
+            assert_eq!(&column[start..start + next.len()], next);
+        }
+    }
+    for (column, first) in sequence
+        .observations
+        .iter()
+        .zip(&history[step].step.observation)
+    {
+        assert_eq!(&column[..first.len()], first);
+    }
+}
+
+/// Author: ksjung (tinker495). Even one surplus byte must fail before a partial gather can
+/// round down its row stride and silently leave a byte unwritten.
+#[test]
+#[should_panic(expected = "incorrect series column size")]
+fn series_sequences_reject_partial_rows() {
+    let cfg = config(1, 8, true, 1, None, StorageMode::LinkedRing);
+    let mut out = FrameBuffers::new(2, &cfg.observations, &cfg.action, 3);
+    out.observations[0].push(0);
+    let mut harness = Harness::new(cfg, 12);
+    while harness.ring.ready_count() == 0 {
+        harness.step();
+    }
+    harness.ring.gather(&[0], &mut out.window_rows(), 1);
+}
+
+/// Author: ksjung (tinker495). With 1024 rows even the shorter five-frame transitions copy
+/// 2.5 MiB. Parallel series draws must match stacked draws under both sampling policies.
+#[test]
+fn parallel_series_match_seeded_stacked_batches() {
+    const WIDTH: usize = 512;
+    const ROWS: usize = 1024;
+    let mut cfg = world::config(1, 1, 64, Some(0.6));
+    cfg.n_step = 1;
+    cfg.horizon = 1;
+    cfg.window.past_obs = FRAMES;
+    cfg.observations = vec![ColumnSpec {
+        name: "pixels".into(),
+        shape: vec![1, WIDTH, 1],
+        dtype: ferrb_core::schema::DType::U8,
+        frame_stack: Some(FRAMES as u8),
+    }];
+    let stacked = Replay::new(cfg.clone()).unwrap();
+    let series = Replay::new(cfg.clone()).unwrap();
+    let mut current = [0; WIDTH * FRAMES];
+    for t in 0..90_i64 {
+        let mut next = current;
+        for (i, pixel) in next.as_chunks_mut::<FRAMES>().0.iter_mut().enumerate() {
+            pixel.rotate_left(1);
+            pixel[FRAMES - 1] = (i + t as usize) as u8;
+        }
+        let priorities = [1.0 + (t % 7) as f64];
+        let step = StepBatch {
+            observations: &[&current],
+            actions: &t.to_le_bytes(),
+            rewards: &[t as f64],
+            next_observations: &[&next],
+            terminated: &[false],
+            truncated: &[false],
+            store_mask: None,
+            priorities: Some(&priorities),
+        };
+        stacked.add(0, &step).unwrap();
+        series.add(0, &step).unwrap();
+        current = next;
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    for uniform in [false, true] {
+        for length in [None, Some(5)] {
+            let mut expected = Buffers::new(ROWS, &cfg.observations, &cfg.action, length);
+            let mut actual = expected.clone();
+            let stride = (FRAMES + length.unwrap_or(1)) * WIDTH;
+            actual.observations[0].resize(ROWS * stride, 0xaa);
+            stacked
+                .sample(0.7, uniform, expected.batch_rows(!uniform))
+                .unwrap();
+            let mut batch = actual.batch_rows(!uniform);
+            batch.window.outcome = match batch.window.outcome {
+                Outcome::Transition { terminateds, .. } => {
+                    Outcome::SeriesTransition { terminateds }
+                }
+                Outcome::Sequence {
+                    length,
+                    terminateds,
+                    filled,
+                } => Outcome::SeriesSequence {
+                    length,
+                    terminateds,
+                    filled,
+                },
+                _ => unreachable!(),
+            };
+            assert!(batch.window.series_bytes().unwrap() > 2 << 20);
+            pool.install(|| series.sample(0.7, uniform, batch)).unwrap();
+            assert_eq!(actual.actions, expected.actions);
+            assert_eq!(actual.rewards, expected.rewards);
+            assert_eq!(actual.terminateds, expected.terminateds);
+            assert_eq!(actual.sequence_terminateds, expected.sequence_terminateds);
+            assert_eq!(actual.filled, expected.filled);
+            assert_eq!(actual.indexes, expected.indexes);
+            assert_eq!(actual.weights, expected.weights);
+            for (row, frames) in actual.observations[0].chunks_exact(stride).enumerate() {
+                let count = length.map_or(1, |k| {
+                    expected.filled[row * k..(row + 1) * k]
+                        .iter()
+                        .filter(|&&v| v)
+                        .count()
+                });
+                for t in 0..=count {
+                    let (column, index) = match length {
+                        Some(k) => (&expected.observations[0], row * (k + 1) + t),
+                        None if t == 0 => (&expected.observations[0], row),
+                        None => (&expected.next_observations[0], row),
+                    };
+                    let start = index * WIDTH * FRAMES;
+                    let image = &column[start..start + WIDTH * FRAMES];
+                    for (i, pixel) in image.as_chunks::<FRAMES>().0.iter().enumerate() {
+                        let rebuilt: [u8; FRAMES] =
+                            std::array::from_fn(|j| frames[(t + j) * WIDTH + i]);
+                        assert_eq!(*pixel, rebuilt);
+                    }
+                }
+            }
         }
     }
 }

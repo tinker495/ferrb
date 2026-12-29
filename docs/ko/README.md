@@ -136,6 +136,8 @@ for key, entries in batch["obs_series"].items():
     successor = entries[:, start : start + window]
 ```
 
+`current`와 `successor`는 모두 창 축을 유지한다. 벡터의 모양은 `(B, 1, *shape)`이며 `current[:, 0]`으로 `(B, *shape)`를 얻는다.
+
 시퀀스는 두 호출에 같은 `sequence_length=K`를 준다. 스텝마다 창을 한 칸씩 옮기며 마지막 관측 뒤에는 마지막 프레임을 반복한다. 패딩된 스택까지 복원하려면 행 `b`의 스텝 `t`에서 창을 `min(t, int(batch["filled"][b].sum()))`부터 읽는다. 프레임 축을 채널 축 바로 앞으로 옮긴 뒤 두 축을 합치면 원래 이미지 스택이 된다.
 
 `prefetch_series`는 `sequence_length`, `beta`, `uniform`, `depth`, `transform`을 키워드 인자로 받는다. `prefetch`처럼 `with` 블록에서 사용한다.

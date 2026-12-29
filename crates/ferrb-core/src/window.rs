@@ -58,7 +58,7 @@ impl Outcome<'_> {
         }
     }
 
-    pub(crate) fn compact(&self) -> bool {
+    fn compact(&self) -> bool {
         use Outcome::{SeriesSequence, SeriesTransition};
         matches!(self, SeriesTransition { .. } | SeriesSequence { .. })
     }
@@ -73,6 +73,13 @@ fn take_rows<'a, T>(buffer: &mut &'a mut [T], rows: usize, count: usize) -> &'a 
 }
 
 impl<'a> WindowRows<'a> {
+    /// Actual series observation bytes for scheduling, independent of the seeded partition.
+    pub fn series_bytes(&self) -> Option<usize> {
+        self.outcome
+            .compact()
+            .then(|| self.observations.iter().map(|column| column.len()).sum())
+    }
+
     /// Removes the first `count` rows and returns them.
     pub fn split_first(&mut self, count: usize) -> WindowRows<'a> {
         let rows = self.rows;
@@ -132,6 +139,26 @@ fn select<T>(buffer: &mut [T], rows: usize, range: Range<usize>) -> &mut [T] {
 }
 
 impl RingStore {
+    /// Validate the full column before selecting a run, so a trailing partial row cannot
+    /// disappear in the integer division used by `select`.
+    fn series_layout(
+        &self,
+        column: &ObservationColumn,
+        length: Option<usize>,
+        rows: usize,
+        buffer_len: usize,
+    ) -> (SeriesSpec, usize) {
+        let spec = SeriesSpec::new(
+            column.stack.map_or(1, |layout| layout.frames),
+            self.config.n_step,
+            self.config.storage_mode,
+            length,
+        );
+        let bytes = spec.entries * column.rows.row_bytes();
+        assert_eq!(buffer_len, rows * bytes, "incorrect series column size");
+        (spec, bytes)
+    }
+
     /// Writes the windows of the ready `slots` to consecutive rows of `out` from `first_row` on.
     pub fn gather(&self, slots: &[u32], out: &mut WindowRows<'_>, first_row: usize) {
         debug_assert!(slots.iter().all(|&slot| self.is_ready(slot as usize)));
@@ -173,15 +200,8 @@ impl RingStore {
             }
             Outcome::SeriesTransition { terminateds } => {
                 for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
-                    let spec = SeriesSpec::new(
-                        column.stack.map_or(1, |layout| layout.frames),
-                        self.config.n_step,
-                        self.config.storage_mode,
-                        None,
-                    );
+                    let (spec, bytes) = self.series_layout(column, None, rows, buffer.len());
                     let dst = select(buffer, rows, range.clone());
-                    let bytes = spec.entries * column.rows.row_bytes();
-                    assert_eq!(dst.len(), slots.len() * bytes);
                     for (&slot, dst) in slots.iter().zip(dst.chunks_exact_mut(bytes)) {
                         let slot = slot as usize;
                         let target = self.meta[slot].target_slot;
@@ -218,17 +238,21 @@ impl RingStore {
             .map(|&slot| self.filled_steps(slot as usize, length))
             .collect();
         for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
+            let stride = if compact {
+                self.series_layout(column, Some(length), rows, buffer.len())
+                    .1
+            } else {
+                (length + 1) * column.bytes()
+            };
             let dst = select(buffer, rows, range.clone());
+            let sequences = dst.chunks_exact_mut(stride);
             if compact && let Some(layout) = column.stack {
-                let bytes = (length + layout.frames) * column.rows.row_bytes();
-                let sequences = dst.chunks_exact_mut(bytes);
                 for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
                     self.write_frame_window(column, layout, slot as usize, len, dst);
                 }
                 continue;
             }
             let bytes = column.bytes();
-            let sequences = dst.chunks_exact_mut((length + 1) * bytes);
             for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
                 for (step, dst) in dst.chunks_exact_mut(bytes).take(len).enumerate() {
                     let slot = self.later(slot as usize, step);

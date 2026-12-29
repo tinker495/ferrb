@@ -78,7 +78,9 @@ class ReplayBuffer:
                 ``(H, W, C * n_frames)`` and rebuild the stacks in ``sample``. The stacks must hold
                 the oldest frame first and start by repeating the reset frame, as Gymnasium's do.
             storage_mode: ``"linked_ring"`` stores each observation once. ``"explicit_next"`` stores
-                ``nxtobs_t`` as well, for data whose steps do not follow each other.
+                ``nxtobs_t`` as well, for data whose steps do not follow each other. In both modes,
+                compressed stacks must follow the same continuity and reset rules. Each
+                ``nxtobs_t`` must shift the current stack by one frame.
             reuse_pool: Write new batches over the arrays of earlier ones that nobody refers to any
                 more.
             pool_memory: Where batches live. Both kinds start on a 64-byte boundary, which lets JAX
@@ -256,7 +258,7 @@ class ReplayBuffer:
 
 @final
 class Prefetcher(Generic[_T_co]):
-    """An endless iterator over batches drawn ahead, made by `ReplayBuffer.prefetch`.
+    """An endless iterator created by `ReplayBuffer.prefetch` or `ReplayBuffer.prefetch_series`.
 
     Use it in a ``with`` statement or `close` it, which ends its thread. If drawing a batch or its
     ``transform`` fails, the exception is raised after the batches before it, and the iterator ends.
