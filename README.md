@@ -88,6 +88,9 @@ At an episode end, `nxtobs_t` must be the final observation, not the one after t
 | `add_worker(worker_id, ...)` | Records one step of one worker, from actor threads that run side by side |
 | `sample(batch_size)` | Draws transitions, for DQN, SAC, TD3 or Rainbow |
 | `sample_sequences(batch_size, length)` | Draws sequences of `length` (`K`) steps, for SPR or BBF |
+| `series_spec(*, sequence_length=None)` | Reports the window and successor position for each observation key |
+| `sample_series(batch_size, beta=0.4, *, sequence_length=None, uniform=False)` | Draws transitions or sequences with one time axis per observation |
+| `prefetch_series(batch_size, ...)` | Prefetches series with the same options as `prefetch` |
 | `update_priorities(indexes, priorities)` | Sets new priorities |
 | `prefetch(batch_size, ...)` | Draws batches of either kind ahead, in a background thread |
 
@@ -110,6 +113,33 @@ The [type stubs](python/ferrb/__init__.pyi) document every argument. Batches are
 | `weights`, `indexes` (drawn by priority) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
 With `reuse_pool=True`, the default, later batches are written over the arrays of earlier ones, but only once nothing refers to them any more.
+
+### Observation series
+
+Use `sample_series` to receive `obs_series` in place of `obses` and `nxtobses`. All other fields match `sample` or, with `sequence_length=K` for K ≥ 1, `sample_sequences`. The same seed and single-threaded call history give the same draws. You can query `series_spec` before the first draw.
+
+| Column and call | `(window, next_offset)` | Shape in `obs_series` |
+| --- | --- | --- |
+| Whole observation, transition | `(1, 1)` | `(B, 2, *shape)` |
+| Compressed image, linked one-step transition | `(F, 1)` | `(B, F + 1, H, W, C)` |
+| Compressed image, `n_step >= 2` or `explicit_next` | `(F, F)` | `(B, 2 * F, H, W, C)` |
+| Whole observation, sequence | `(1, None)` | `(B, K + 1, *shape)` |
+| Compressed image, sequence | `(F, None)` | `(B, K + F, H, W, C)` |
+
+Vectors, uncompressed images and `n_frames=1` use whole observations. For compressed images, `F = n_frames` and each entry holds one frame, oldest first. The successor position is fixed for every transition in a column, even if an episode ended early.
+
+```python
+spec = buffer.series_spec()
+batch = buffer.sample_series(32)
+for key, entries in batch["obs_series"].items():
+    window, start = spec[key]
+    current = entries[:, :window]
+    successor = entries[:, start : start + window]
+```
+
+For sequences, pass the same `sequence_length=K` to both calls. Frame windows advance one entry per step. After the last successor, the final frame repeats. To reproduce padded stacks for row `b` at step `t`, start at `min(t, int(batch["filled"][b].sum()))`. To restore the channel-stacked image, move the frame axis just before the channel axis and merge the two.
+
+`prefetch_series` accepts `sequence_length`, `beta`, `uniform`, `depth` and `transform` as keyword arguments. Use it in a `with` block just like `prefetch`.
 
 ### Upgrading from v0.1
 

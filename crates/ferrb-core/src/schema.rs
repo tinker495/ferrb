@@ -73,3 +73,32 @@ pub struct WindowSpec {
     pub past_obs: usize,
     pub pad_past: PadPolicy,
 }
+
+/// Layout of one observation column in a series, measured in single frames or whole rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeriesSpec {
+    pub window: usize,
+    /// Start of the second window in a transition. Sequences slide one entry at a time.
+    pub next_offset: Option<usize>,
+    pub entries: usize,
+}
+
+impl SeriesSpec {
+    pub fn new(
+        window: usize,
+        n_step: usize,
+        storage_mode: StorageMode,
+        length: Option<usize>,
+    ) -> Self {
+        let (tail, next_offset) = match length {
+            Some(length) => (length, None),
+            None if storage_mode == StorageMode::LinkedRing && n_step == 1 => (1, Some(1)),
+            None => (window, Some(window)),
+        };
+        Self {
+            window,
+            next_offset,
+            entries: window + tail,
+        }
+    }
+}

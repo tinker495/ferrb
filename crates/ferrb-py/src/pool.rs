@@ -7,7 +7,7 @@
 use std::slice;
 use std::sync::Arc;
 
-use ferrb_core::replay::{BatchRows, PriorityRows};
+use ferrb_core::replay::{BatchRows, PriorityRows, ReplayConfig};
 use ferrb_core::window::{self, WindowRows};
 use numpy::npyffi::flags::NPY_ARRAY_CARRAY;
 use numpy::prelude::*;
@@ -32,6 +32,8 @@ const KINDS: usize = 8;
 pub(crate) struct BatchKind {
     /// `Some` is for sequences of that many transitions.
     pub(crate) length: Option<usize>,
+    /// Series have a time axis after the batch axis, even for transitions.
+    pub(crate) series: bool,
     /// Drawn by priority, and thus with weights and indexes.
     pub(crate) weighted: bool,
 }
@@ -158,9 +160,11 @@ impl<T> Outputs<T> {
                 nxtobses,
                 terminateds,
             } => (nxtobses.as_slice(), [Some(terminateds), None]),
+            Outcome::SeriesTransition { terminateds } => (&[][..], [Some(terminateds), None]),
             Outcome::Sequence {
                 terminateds,
                 filled,
+                ..
             } => (&[][..], [Some(terminateds), Some(filled)]),
         };
         let priority = self.priority.iter();
@@ -174,8 +178,18 @@ impl<T> Outputs<T> {
 }
 
 enum Outcome<T> {
-    Transition { nxtobses: Vec<T>, terminateds: T },
-    Sequence { terminateds: T, filled: T },
+    Transition {
+        nxtobses: Vec<T>,
+        terminateds: T,
+    },
+    SeriesTransition {
+        terminateds: T,
+    },
+    Sequence {
+        series: bool,
+        terminateds: T,
+        filled: T,
+    },
 }
 
 struct Priority<T> {
@@ -190,6 +204,7 @@ impl BatchPool {
     pub(crate) fn new(
         py: Python<'_>,
         observations: &[Column],
+        config: &ReplayConfig,
         action: &Column,
         kind: BatchKind,
         slots: usize,
@@ -205,21 +220,39 @@ impl BatchPool {
         let stacked = |axes: &[usize]| observations.iter().map(|c| column(axes, c)).collect();
         let single = dtype::<f32>(py);
         let boolean = dtype::<bool>(py);
-        let (obses, actions, rewards, outcome) = match kind.length {
-            None => (
-                stacked(&[]),
-                column(&[], action),
-                pool(&single, &[1], &[]),
-                Outcome::Transition {
-                    nxtobses: stacked(&[]),
-                    terminateds: pool(&single, &[1], &[]),
-                },
-            ),
+        let obses = if kind.series {
+            observations
+                .iter()
+                .zip(&config.observations)
+                .zip(config.series_spec(kind.length))
+                .map(|((column, spec), series)| {
+                    pool(column.dtype.bind(py), &[series.entries], &spec.shape)
+                })
+                .collect()
+        } else {
+            match kind.length {
+                Some(length) => stacked(&[length + 1]),
+                None => stacked(&[]),
+            }
+        };
+        let (actions, rewards, outcome) = match kind.length {
+            None => {
+                let terminateds = pool(&single, &[1], &[]);
+                let outcome = if kind.series {
+                    Outcome::SeriesTransition { terminateds }
+                } else {
+                    Outcome::Transition {
+                        nxtobses: stacked(&[]),
+                        terminateds,
+                    }
+                };
+                (column(&[], action), pool(&single, &[1], &[]), outcome)
+            }
             Some(length) => (
-                stacked(&[length + 1]),
                 column(&[length], action),
                 pool(&single, &[length], &[]),
                 Outcome::Sequence {
+                    series: kind.series,
                     terminateds: pool(&boolean, &[length], &[]),
                     filled: pool(&boolean, &[length], &[]),
                 },
@@ -267,10 +300,15 @@ impl BatchPool {
                         nxtobses: take_all(nxtobses)?,
                         terminateds: take(terminateds)?,
                     },
+                    Outcome::SeriesTransition { terminateds } => Outcome::SeriesTransition {
+                        terminateds: take(terminateds)?,
+                    },
                     Outcome::Sequence {
+                        series,
                         terminateds,
                         filled,
                     } => Outcome::Sequence {
+                        series: *series,
                         terminateds: take(terminateds)?,
                         filled: take(filled)?,
                     },
@@ -339,14 +377,33 @@ impl<'py> Batch<'py> {
                         next_observations: nxtobses.iter_mut().map(OutputArray::bytes).collect(),
                         terminateds: terminateds.elements(),
                     },
+                    Outcome::SeriesTransition { terminateds } => {
+                        window::Outcome::SeriesTransition {
+                            terminateds: terminateds.elements(),
+                        }
+                    }
                     Outcome::Sequence {
+                        series,
                         terminateds,
                         filled,
-                    } => window::Outcome::Sequence {
-                        length: filled.0.shape()[1],
-                        terminateds: terminateds.elements(),
-                        filled: filled.elements(),
-                    },
+                    } => {
+                        let length = filled.0.shape()[1];
+                        let terminateds = terminateds.elements();
+                        let filled = filled.elements();
+                        if *series {
+                            window::Outcome::SeriesSequence {
+                                length,
+                                terminateds,
+                                filled,
+                            }
+                        } else {
+                            window::Outcome::Sequence {
+                                length,
+                                terminateds,
+                                filled,
+                            }
+                        }
+                    }
                 },
             },
             priority: priority
@@ -378,7 +435,13 @@ impl<'py> Batch<'py> {
             priority,
         } = self.arrays;
         let batch = PyDict::new(py);
-        batch.set_item(intern!(py, "obses"), observations(obses)?)?;
+        let key = match &outcome {
+            Outcome::SeriesTransition { .. } | Outcome::Sequence { series: true, .. } => {
+                intern!(py, "obs_series")
+            }
+            _ => intern!(py, "obses"),
+        };
+        batch.set_item(key, observations(obses)?)?;
         batch.set_item(intern!(py, "actions"), actions.0)?;
         batch.set_item(intern!(py, "rewards"), rewards.0)?;
         match outcome {
@@ -389,9 +452,13 @@ impl<'py> Batch<'py> {
                 batch.set_item(intern!(py, "nxtobses"), observations(nxtobses)?)?;
                 batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
             }
+            Outcome::SeriesTransition { terminateds } => {
+                batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
+            }
             Outcome::Sequence {
                 terminateds,
                 filled,
+                ..
             } => {
                 batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
                 batch.set_item(intern!(py, "filled"), filled.0)?;

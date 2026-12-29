@@ -162,6 +162,32 @@ class ReplayBuffer:
         remaining entries repeat the last step and the observation it led to.
         """
 
+    def series_spec(
+        self, *, sequence_length: int | None = None
+    ) -> dict[str, tuple[int, int | None]]:
+        """Return (window, next_offset) per key without drawing a batch.
+
+        The window is one whole observation or F individual frames. The successor starts at
+        entry 1 for linked one-step transitions and at window otherwise. For sequences the
+        second value is None and each step advances the window by one.
+        """
+
+    def sample_series(
+        self,
+        batch_size: int,
+        beta: float = 0.4,
+        *,
+        sequence_length: int | None = None,
+        uniform: bool = False,
+    ) -> dict[str, Any]:
+        """Draw the same transitions or sequences with observations in ``obs_series``.
+
+        Each array has shape (B, window + next_offset, *entry) for transitions, or
+        (B, window + K, *entry) for K steps. Compressed images store single (H, W, C)
+        frames. Clamp sequence window starts to the number of filled steps per row to
+        repeat the final observation. Other fields match `sample` or `sample_sequences`.
+        """
+
     def update_priorities(self, indexes: ArrayLike, priorities: ArrayLike) -> None:
         """Set the priorities of sampled transitions.
 
@@ -203,6 +229,30 @@ class ReplayBuffer:
                 returns, e.g. ``jax.device_put``. Leave out ``indexes`` when the batch moves to a
                 device, as `update_priorities` needs them.
         """
+
+    @overload
+    def prefetch_series(
+        self,
+        batch_size: int,
+        *,
+        sequence_length: int | None = None,
+        beta: float = 0.4,
+        uniform: bool = False,
+        depth: int = 2,
+        transform: None = None,
+    ) -> Prefetcher[dict[str, Any]]: ...
+    @overload
+    def prefetch_series(
+        self,
+        batch_size: int,
+        *,
+        sequence_length: int | None = None,
+        beta: float = 0.4,
+        uniform: bool = False,
+        depth: int = 2,
+        transform: Callable[[dict[str, Any]], _T],
+    ) -> Prefetcher[_T]:
+        """Prefetch `sample_series` batches with the queue and transform behavior of `prefetch`."""
 
 @final
 class Prefetcher(Generic[_T_co]):

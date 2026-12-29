@@ -42,16 +42,13 @@ pub(crate) struct Request {
     rows: usize,
     /// `Some` asks for sequences of that many transitions.
     length: Option<usize>,
+    series: bool,
     beta: f64,
     uniform: bool,
 }
 
 impl Request {
     fn new(batch_size: i64, length: Option<i64>, beta: f64, uniform: bool) -> PyResult<Self> {
-        let at_least_one = |value, name| match count(value, name)? {
-            0 => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
-            value => Ok(value),
-        };
         if !(beta.is_finite() && beta >= 0.0) {
             return Err(PyValueError::new_err(format!(
                 "beta must be finite and not negative, got {beta}"
@@ -59,12 +56,40 @@ impl Request {
         }
         Ok(Self {
             rows: at_least_one(batch_size, "batch_size")?,
+            series: false,
             length: length
                 .map(|length| at_least_one(length, "length"))
                 .transpose()?,
             beta,
             uniform,
         })
+    }
+
+    fn series(
+        batch_size: i64,
+        sequence_length: Option<i64>,
+        beta: f64,
+        uniform: bool,
+    ) -> PyResult<Self> {
+        let request = Self::new(batch_size, None, beta, uniform)?;
+        Ok(Self {
+            length: series_length(sequence_length)?,
+            series: true,
+            ..request
+        })
+    }
+}
+
+fn series_length(length: Option<i64>) -> PyResult<Option<usize>> {
+    length
+        .map(|length| at_least_one(length, "sequence_length"))
+        .transpose()
+}
+
+fn at_least_one(value: i64, name: &str) -> PyResult<usize> {
+    match count(value, name)? {
+        0 => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
+        value => Ok(value),
     }
 }
 
@@ -119,6 +144,7 @@ impl ReplayBuffer {
     fn kind(&self, request: &Request) -> BatchKind {
         BatchKind {
             length: request.length,
+            series: request.series,
             weighted: self.replay.config().priority.is_some() && !request.uniform,
         }
     }
@@ -126,10 +152,17 @@ impl ReplayBuffer {
     /// A pool of up to `slots` arrays per output, or of none if they are not to be reused.
     fn new_pool(&self, py: Python<'_>, kind: BatchKind, slots: usize) -> BatchPool {
         let slots = if self.reuse_pool { slots } else { 0 };
-        BatchPool::new(py, &self.observations, &self.action, kind, slots)
+        BatchPool::new(
+            py,
+            &self.observations,
+            self.replay.config(),
+            &self.action,
+            kind,
+            slots,
+        )
     }
 
-    /// Draws a batch into arrays of `pool`. `detach` releases the GIL whatever the size.
+    /// Prefetched stacked batches always detach. Series never interleave frame stacks.
     pub(crate) fn draw<'py>(
         &self,
         py: Python<'py>,
@@ -145,7 +178,9 @@ impl ReplayBuffer {
         } = request;
         let mut batch = pool.take(py, rows, &self.memory)?;
         let output = batch.as_rows();
-        let sampled = if detach || rows >= DETACH_ROWS || self.replay.rebuilds_frames() {
+        let sampled = if rows >= DETACH_ROWS
+            || (!request.series && (detach || self.replay.rebuilds_frames()))
+        {
             py.detach(|| self.replay.sample(beta, uniform, output))
         } else {
             self.replay.sample(beta, uniform, output)
@@ -491,6 +526,36 @@ impl ReplayBuffer {
         self.draw_pooled(py, &Request::new(batch_size, Some(length), beta, uniform)?)
     }
 
+    #[pyo3(signature = (*, sequence_length = None))]
+    fn series_spec<'py>(
+        &self,
+        py: Python<'py>,
+        sequence_length: Option<i64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let specs = self
+            .replay
+            .config()
+            .series_spec(series_length(sequence_length)?);
+        let result = PyDict::new(py);
+        for (key, spec) in self.observation_keys.iter().zip(specs) {
+            result.set_item(key, (spec.window, spec.next_offset))?;
+        }
+        Ok(result)
+    }
+
+    #[pyo3(signature = (batch_size, beta = 0.4, *, sequence_length = None, uniform = false))]
+    fn sample_series<'py>(
+        &self,
+        py: Python<'py>,
+        batch_size: i64,
+        beta: f64,
+        sequence_length: Option<i64>,
+        uniform: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let request = Request::series(batch_size, sequence_length, beta, uniform)?;
+        self.draw_pooled(py, &request)
+    }
+
     fn update_priorities(
         &self,
         py: Python<'_>,
@@ -533,6 +598,40 @@ impl ReplayBuffer {
             0 => return Err(PyValueError::new_err("depth must be at least 1")),
             depth => depth,
         };
+        check_callable(py, "transform", transform.as_ref())?;
+        let job = Job {
+            buffer: slf.clone().unbind(),
+            // On top of the batches drawn ahead, a loop holds the one it works on, and for a
+            // moment the one before.
+            pool: buffer.new_pool(py, buffer.kind(&request), depth.saturating_add(2)),
+            request,
+            transform,
+        };
+        Prefetcher::start(py, job, depth)
+    }
+
+    #[pyo3(signature = (
+        batch_size,
+        *,
+        sequence_length = None,
+        beta = 0.4,
+        uniform = false,
+        depth = 2,
+        transform = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn prefetch_series(
+        slf: &Bound<'_, Self>,
+        batch_size: i64,
+        sequence_length: Option<i64>,
+        beta: f64,
+        uniform: bool,
+        depth: i64,
+        transform: Option<Py<PyAny>>,
+    ) -> PyResult<Prefetcher> {
+        let (py, buffer) = (slf.py(), slf.get());
+        let request = Request::series(batch_size, sequence_length, beta, uniform)?;
+        let depth = at_least_one(depth, "depth")?;
         check_callable(py, "transform", transform.as_ref())?;
         let job = Job {
             buffer: slf.clone().unbind(),

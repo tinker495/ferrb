@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::ring::{FrameStackError, RingConfig, SlotMeta, StepBatch, TARGET_WORKER_TIP};
 use crate::rng::StreamRng;
 use crate::router::{PrioritizedRouter, ShardRouter, UniformRouter};
-use crate::schema::{ColumnSpec, StorageMode, WindowSpec};
+use crate::schema::{ColumnSpec, SeriesSpec, StorageMode, WindowSpec};
 use crate::shard::{Shard, SlotIndex};
 use crate::window::WindowRows;
 
@@ -96,6 +96,13 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl ReplayConfig {
+    /// Per-column layouts in observation order, shared by introspection and allocation.
+    pub fn series_spec(&self, length: Option<usize>) -> impl Iterator<Item = SeriesSpec> + '_ {
+        self.observations.iter().map(move |column| {
+            SeriesSpec::new(column.stack_len(), self.n_step, self.storage_mode, length)
+        })
+    }
+
     fn ring(&self, workers: usize) -> RingConfig {
         RingConfig {
             workers,
@@ -149,9 +156,18 @@ impl ReplayConfig {
                 self.n_step, self.horizon
             )
         })?;
+        // One stack_depth counter per slot serves every compressed image, in either mode.
+        let mut stacks = self
+            .observations
+            .iter()
+            .filter_map(|column| column.frame_stack);
+        let depth = stacks.next().unwrap_or(1);
         require(
-            self.window.past_obs == 1 || self.storage_mode == StorageMode::LinkedRing,
-            &|| "frame stacks can only be compressed with linked_ring storage".into(),
+            depth > 0 && self.window.past_obs == usize::from(depth) && stacks.all(|n| n == depth),
+            &|| {
+                "linked_ring and explicit_next require one frame stack depth matching past_obs"
+                    .into()
+            },
         )?;
         let ring = self.ring(self.workers.div_ceil(self.shards));
         let minimum = ring.min_worker_capacity();
@@ -402,8 +418,17 @@ impl Replay {
             &PrioritizedRouter
         };
         let batch_size = out.window.rows;
-        // Observation bytes of one row: transitions hold two of them.
-        let row_bytes = self.observation_bytes * (out.window.outcome.steps() + 1);
+        // Chunk numbers seed the random streams. Keep the same partition for both layouts,
+        // but decide whether to use threads from the bytes we will actually copy.
+        let outcome = &out.window.outcome;
+        let row_bytes = self.observation_bytes * (outcome.steps() + 1);
+        let compact = outcome.compact();
+        let output_bytes = if compact {
+            let columns = &out.window.observations;
+            columns.iter().map(|column| column.len()).sum()
+        } else {
+            batch_size * row_bytes
+        };
         let summaries: Vec<_> = self.shards.iter().map(Shard::summary).collect();
         if summaries.iter().all(|summary| summary.ready_count == 0) {
             return Err(EmptyReplay);
@@ -442,8 +467,8 @@ impl Replay {
                 )
             })
             .collect();
-        let tasks = batch_size * row_bytes / TASK_BYTES;
-        if tasks > 1 && (batch_size >= PARALLEL_BATCH || self.rebuilds_frames()) {
+        let tasks = output_bytes / TASK_BYTES;
+        if tasks > 1 && (batch_size >= PARALLEL_BATCH || (!compact && self.rebuilds_frames())) {
             // No task holds a lock while it waits for others, so a waiting writer cannot
             // deadlock with them.
             let task_chunks = chunks.len().div_ceil(tasks);
