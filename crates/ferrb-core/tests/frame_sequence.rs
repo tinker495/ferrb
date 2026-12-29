@@ -277,7 +277,7 @@ fn check_transitions(harness: &Harness) {
         assert_eq!(stack_window(frames, 0), current.observation[0]);
         assert_eq!(stack_window(frames, offset), next[0]);
         let end = (FRAMES + offset) * PIXELS;
-        for pad in frames[end..].chunks_exact(PIXELS) {
+        for pad in frames[end..].as_chunks::<PIXELS>().0 {
             assert_eq!(pad, &frames[end - PIXELS..end]);
         }
         let at = 2 * row * state_bytes;
