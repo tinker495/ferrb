@@ -66,11 +66,19 @@ n-step results are computed once, when the window completes, so sampling only re
 Storage does not depend on what is sampled, so a single `ReplayBuffer` serves every use. Each call decides what it draws:
 
 - `sample` returns transitions with the cached n-step results.
-- `sample_sequences` returns `length` consecutive steps with the reward of each. The length may differ from call to call. With `stack_frames=False` on a compressed buffer, each frame-stacked image column returns `length + n_frames` consecutive single frames instead of `length + 1` interleaved stacks.
+- `sample_sequences` returns `length` consecutive steps with the reward of each. The length may differ from call to call.
 
 Both draw from the same ready slots, in proportion to the priorities if the buffer has any. `uniform=True` ignores them for one batch and thus returns neither weights nor indexes. `beta=0.0` is something else: it draws by priority and sets every weight to 1.
 
 `alpha=None`, the default, builds no trees. Arguments that only make sense with priorities are then rejected.
+
+### Compact observations
+
+With `compress_observations=True`, both calls and their prefetch variants accept `stack_frames=False`. The [batch layouts](../README.md#sampling-individual-frames) keep the column dtypes. A single frame writer starts with the original stack of `F = n_frames` frames, copies the required later frames in worker order, then reads the final successor from a linked slot, boundary row or worker tip. Any unused positions repeat that last frame.
+
+- A sequence reserves `K + F` frames. All windows up to and including the successor at `filled.sum()` for that row reconstruct exactly. Clamp later window starts to this position to repeat the entire final stack. Plain columns retain all `K + 1` observations.
+- A transition reserves `F + min(n_step, F)` frames. The completed return spans `k` steps, obtained from the boundary owner's absolute step when the cached target is a boundary. Otherwise `k = n_step`. Only the last `min(k, F)` new frames are needed. For `k > F` this skips the gap between stacks. The pooled `uint8` array `frame_offsets` records the successor start `min(k, F)` for each row. A fixed start would yield a shifted stack on early termination or truncation. Plain columns store the two endpoints together in `obses`.
+- With `F = 1` the stored layout stays unchanged. Each transition has two observations and its offset is always 1.
 
 ### Priority trees
 
@@ -85,7 +93,7 @@ Workers are divided over shards, `min(worker_size, 16)` by default. Each `Shard`
 `sample` works in three steps:
 
 1. A `ShardRouter` turns the summaries into one count per shard, by ready slots (`UniformRouter`) or by priority mass (`PrioritizedRouter`).
-2. The batch is cut into chunks. Each has its own random stream, derived from the seed and its index.
+2. The batch is cut into chunks. Each has its own random stream, derived from the seed and its index. Chunk boundaries use the equivalent stacked row size so switching layouts preserves the draws.
 3. Chunks draw slots and gather rows under shard read locks, on one thread or several.
 
 Batches from one calling thread therefore depend only on the seed and the history of calls, however many threads gather them.
@@ -136,7 +144,7 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 
 - `add` and `update_priorities` release the GIL from 64 rows on. For less, handing it over costs more than the work.
 - `sample` and `sample_sequences` release it from 64 rows on, and for any batch that rebuilds frame stacks.
-- `Prefetcher` releases it whenever it waits, in its own thread and in the caller's.
+- `Prefetcher` uses the same threshold for drawing batches and always releases the GIL while waiting, in both threads.
 - No call acquires or releases the GIL while it holds a shard lock, so the two cannot deadlock.
 
 ### Parallel gathering
@@ -144,13 +152,13 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 Sampling uses `rayon` when both conditions hold:
 
 - the batch has at least 512 rows, or it rebuilds frame stacks;
-- its observations fill at least two tasks of 1 MiB each. Copying less takes no longer than waking a thread.
+- its actual output observations fill at least two tasks of 1 MiB each. Copying less takes no longer than waking a thread.
 
 ### `BatchPool`
 
 Filling the pages of a fresh batch costs more than computing it, so `BatchPool` keeps up to four arrays per output and writes over one whose `Py_REFCNT` is 1. Any view, buffer or zero-copy consumer such as JAX holds a reference and thereby protects its array. `reuse_pool=False` allocates every batch anew.
 
-A buffer keeps separate arrays for every kind of batch, that is for each combination of batch size, sequence length and presence of weights. It remembers the eight kinds used last and drops the arrays of older ones.
+A buffer caches the eight most recent combinations of transition or sequence length, frame layout and presence of weights. Each array must also match the requested row count, shape, dtype and writable C layout before reuse.
 
 ### Batch memory
 

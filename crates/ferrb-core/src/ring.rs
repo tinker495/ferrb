@@ -490,7 +490,10 @@ impl RingStore {
     /// Stack depth of a step whose frames continue the worker's newest slot.
     fn next_stack_depth(&self, worker: usize) -> u8 {
         let newest = self.slot(worker, self.workers[worker].head - 1);
-        (self.meta[newest].stack_depth + 1).min(self.config.window.past_obs as u8)
+        self.meta[newest]
+            .stack_depth
+            .saturating_add(1)
+            .min(self.config.window.past_obs as u8)
     }
 
     /// Takes the slot of the worker's next step and retires everything that needed its old

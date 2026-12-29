@@ -265,7 +265,7 @@ def test_prefetch_unstacked_sequences() -> None:
 
 
 def test_unstacked_sequences_validation() -> None:
-    """`stack_frames=False` requires both a sequence request and `compress_observations=True`."""
+    """Codex and Antigravity. Reject invalid compact requests before starting prefetch."""
     uncompressed = ferrb.ReplayBuffer(
         32, {"pixels": (8, 8, 4)}, (1,), horizon=3, compress_observations=False
     )
@@ -274,8 +274,141 @@ def test_unstacked_sequences_validation() -> None:
     with pytest.raises(ValueError, match="compress_observations=True"):
         uncompressed.prefetch(2, sequence_length=3, stack_frames=False)
 
+    with pytest.raises(ValueError, match="compress_observations=True"):
+        uncompressed.sample(2, stack_frames=False)
+    with pytest.raises(ValueError, match="compress_observations=True"):
+        uncompressed.prefetch(2, stack_frames=False)
+
     compressed = ferrb.ReplayBuffer(
         32, {"pixels": (8, 8, 4)}, (1,), horizon=3, compress_observations=True
     )
     with pytest.raises(ValueError, match="sequence_length"):
-        compressed.prefetch(2, stack_frames=False)
+        compressed.prefetch(2, stack_frames=False, sequence_length=0)
+
+
+def _compact_buffer(n_frames: int, n_step: int) -> ferrb.ReplayBuffer:
+    space: dict[str, tuple[int, ...]] = {"rgb": (2, 3, 3 * n_frames), "state": (1,)}
+    replay = ferrb.ReplayBuffer(
+        32,
+        space,
+        (1,),
+        compress_observations=True,
+        observation_dtypes={"rgb": "float32"},
+        n_frames=n_frames,
+        n_step=n_step,
+        alpha=0.5,
+        seed=42,
+    )
+    frames = np.random.default_rng(5).standard_normal((41, 2, 3, 3), dtype=np.float32)
+
+    def obs(t: int) -> dict[str, np.ndarray]:
+        indexes = np.maximum(0, np.arange(t - n_frames + 1, t + 1))
+        return {"rgb": np.concatenate(list(frames[indexes]), axis=-1), "state": np.array([t])}
+
+    for t in range(40):
+        replay.add(obs(t), [t], t, obs(t + 1), t % 16 == 7, truncated=t % 16 == 15)
+    return replay
+
+
+@pytest.mark.parametrize(("frames", "steps"), [(1, 3), (4, 1), (4, 3), (4, 4), (4, 7)])
+def test_compact_transition_endpoints(frames: int, steps: int) -> None:
+    """Codex. A shortened return needs its exact successor even when truncation bootstraps."""
+    compact = _compact_buffer(frames, steps)
+    reference = _compact_buffer(frames, steps)
+    for uniform in (False, True):
+        got = compact.sample(64, uniform=uniform, stack_frames=False)
+        expected = reference.sample(64, uniform=uniform)
+        assert got.keys() == (expected.keys() - {"nxtobses"}) | {"frame_offsets"}
+        for key in expected.keys() - {"obses", "nxtobses"}:
+            np.testing.assert_array_equal(got[key], expected[key])
+        offsets = got["frame_offsets"]
+        assert offsets.shape == (64,) and offsets.dtype == np.uint8
+        starts = got["actions"][:, 0].astype(int)
+        np.testing.assert_array_equal(offsets, np.minimum(min(frames, steps), 8 - starts % 8))
+        pixels = got["obses"]["rgb"]
+        assert pixels.shape == (64, frames + min(frames, steps), 2, 3, 3)
+        assert pixels.dtype == np.float32
+        assert got["obses"]["state"].shape == (64, 2, 1)
+        for endpoint, name in enumerate(("obses", "nxtobses")):
+            np.testing.assert_array_equal(
+                got["obses"]["state"][:, endpoint], expected[name]["state"]
+            )
+            for row in range(64):
+                offset = int(offsets[row]) if endpoint else 0
+                rebuilt = _reconstruct_stack(pixels[row], offset, frames)
+                np.testing.assert_array_equal(rebuilt, expected[name]["rgb"][row])
+
+
+def test_prefetch_compact_transitions_keeps_views_alive() -> None:
+    """Codex. Views of both pooled frame and offset arrays must survive reuse and eviction."""
+    source = _compact_buffer(4, 3)
+    direct = _compact_buffer(4, 3)
+    with source.prefetch(8, stack_frames=False, depth=2) as stream:
+        first = next(stream)
+        pixels = first["obses"]["rgb"][:, :2]
+        offsets = first["frame_offsets"][:]
+        del first
+        original = direct.sample(8, stack_frames=False)
+        for _ in range(8):
+            np.testing.assert_equal(next(stream), direct.sample(8, stack_frames=False))
+        np.testing.assert_array_equal(pixels, original["obses"]["rgb"][:, :2])
+        np.testing.assert_array_equal(offsets, original["frame_offsets"])
+
+
+def test_layout_does_not_change_seeded_draws() -> None:
+    """Codex. Vary the layout across chunk and parallel thresholds without changing PER rows."""
+
+    def make() -> ferrb.ReplayBuffer:
+        replay = ferrb.ReplayBuffer(
+            32, {"pixels": (64, 64, 4)}, (1,), compress_observations=True, alpha=0.5, seed=4
+        )
+        obs = np.zeros((64, 64, 4), np.uint8)
+        for t in range(25):
+            replay.add({"pixels": obs}, [t], t, {"pixels": obs}, False, priorities=t + 1)
+        return replay
+
+    compact, stacked = make(), make()
+    draws: list[tuple[int | None, int]] = [(None, 512), (1, 32), (None, 32), (5, 32), (1, 32)]
+    for length, rows in draws:
+        if length is None:
+            got = compact.sample(rows, stack_frames=False)
+            expected = stacked.sample(rows)
+            assert got["obses"]["pixels"].shape == (rows, 5, 64, 64, 1)
+            assert "frame_offsets" in got and "filled" not in got
+        else:
+            got = compact.sample_sequences(rows, length, stack_frames=False)
+            expected = stacked.sample_sequences(rows, length)
+            assert got["obses"]["pixels"].shape == (rows, 4 + length, 64, 64, 1)
+            assert "filled" in got and "frame_offsets" not in got
+        for key in ("actions", "rewards", "terminateds", "indexes", "weights"):
+            np.testing.assert_array_equal(got[key], expected[key])
+
+
+def test_maximum_stack_depth_does_not_wrap() -> None:
+    """Codex. A 255-frame history must saturate before the next increment overflows uint8."""
+    replay = ferrb.ReplayBuffer(
+        256, {"pixels": (1, 1, 255)}, (1,), compress_observations=True, n_frames=255
+    )
+
+    def obs(t: int) -> dict[str, np.ndarray]:
+        values = np.maximum(0, np.arange(t - 254, t + 1)).astype(np.uint8)
+        return {"pixels": values.reshape(1, 1, 255)}
+
+    for t in range(257):
+        replay.add(obs(t), [t], t, obs(t + 1), False)
+    batch = replay.sample(8, stack_frames=False)
+    for row, t in enumerate(batch["actions"][:, 0].astype(int)):
+        pixels = batch["obses"]["pixels"][row]
+        for offset in (0, 1):
+            np.testing.assert_array_equal(
+                _reconstruct_stack(pixels, offset, 255), obs(t + offset)["pixels"]
+            )
+
+
+def test_single_frame_sequences_match_stacked_observations() -> None:
+    """Codex. Compression with one frame has no overlap and must preserve even padded rows."""
+    reference, compact = _compact_buffer(1, 1), _compact_buffer(1, 1)
+    for length in (1, 5):
+        expected = reference.sample_sequences(12, length)
+        got = compact.sample_sequences(12, length, stack_frames=False)
+        np.testing.assert_equal(got, expected)

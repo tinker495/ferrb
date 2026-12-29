@@ -100,7 +100,7 @@ buffer.update_priorities(batch["indexes"], td_errors)
 
 | 키 | `sample` | `sample_sequences` |
 | --- | --- | --- |
-| `obses` | `(B, *obs)`의 dict | `(B, K + 1, *obs)`의 dict (`stack_frames=False`면 `(B, K + n_frames, H, W, C)`) |
+| `obses` | `(B, *obs)`의 dict | `(B, K + 1, *obs)`의 dict |
 | `nxtobses` | `(B, *obs)`의 dict | – |
 | `actions` | `(B, *action)` | `(B, K, *action)` |
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |
@@ -109,6 +109,23 @@ buffer.update_priorities(batch["indexes"], td_errors)
 | `weights`, `indexes` (우선순위로 뽑을 때) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
 기본값인 `reuse_pool=True`에서는 이후의 배치가 이전 배치의 배열을 덮어쓴다. 단, 그 배열을 아무도 참조하지 않을 때만 그렇게 한다.
+
+### 프레임 단위로 샘플링하기
+
+`compress_observations=True`로 버퍼를 만들었다면 `sample`, `sample_sequences`, `prefetch`에 `stack_frames=False`를 넘겨 학습기에서 직접 스택을 조립할 수 있다. 생략하면 위 표의 기본 형식을 쓴다. 아래에서 `F = n_frames`이고 `C`는 프레임당 채널 수다. dtype, 행동, 보상, 종료 플래그, 우선순위 관련 출력은 그대로다.
+
+| 프레임 단위 출력 | `sample(B)` | `sample_sequences(B, K)` |
+| --- | --- | --- |
+| `obses` 이미지 | `(B, F + min(n_step, F), H, W, C)` | `(B, K + F, H, W, C)` |
+| `obses`의 나머지 컬럼 | 현재와 다음 관측값을 담은 `(B, 2, *obs)` | `(B, K + 1, *obs)` |
+| `frame_offsets` | `uint8 (B,)` | – |
+| `nxtobses` | – | – |
+
+전이는 `b`번째 행의 0과 `int(batch["frame_offsets"][b])`에서 각각 `F`개 프레임을 읽는다. 4프레임 스택 두 개가 한 스텝 차이라면 5칸이면 된다. 종료나 시간 제한으로 `k`스텝에서 끊기면 다음 스택은 `min(k, F)`에서 시작한다. 두 스택이 겹치지 않으면 사이의 프레임을 생략하고 나란히 둔다. 오프셋은 배열 안의 위치이므로 긴 전이의 경과 스텝 수를 알 수는 없다.
+
+시퀀스는 0부터 `int(batch["filled"][b].sum())`까지 각 위치에서 `F`개 프레임을 읽는다. 마지막 위치에서 최종 관측값을 얻는다. 전이와 시퀀스 모두 남는 칸에는 최종 관측값의 최신 프레임을 반복한다. 패딩 구간에서 스택 전체를 반복하려면 시작 위치를 마지막 유효 위치로 제한한다. `F = 1`이면 관측값 자체가 프레임 하나다.
+
+단일 프레임이 담긴 행에서 위치 `i`의 스택을 오래된 프레임부터 채널 축으로 복원하려면 `np.concatenate(list(row[i : i + F]), axis=-1)`을 쓴다.
 
 ### v0.1에서 옮기기
 

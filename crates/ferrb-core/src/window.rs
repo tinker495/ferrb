@@ -15,8 +15,7 @@ use crate::storage::ColumnStore;
 #[derive(Debug)]
 pub struct WindowRows<'a> {
     pub rows: usize,
-    /// One buffer per observation column: a stacked observation per row, `length + 1` of them,
-    /// or `length + stack_len` single frames for `Outcome::FrameSequence`.
+    /// One buffer per observation column, in the layout specified by `outcome`.
     pub observations: Vec<&'a mut [u8]>,
     pub actions: &'a mut [u8],
     pub rewards: &'a mut [f32],
@@ -28,6 +27,13 @@ pub enum Outcome<'a> {
     /// Single transitions, whose reward and successor span the n-step window.
     Transition {
         next_observations: Vec<&'a mut [u8]>,
+        terminateds: &'a mut [f32],
+    },
+    /// The same n-step transition with both endpoints in each observation column. Stacks of
+    /// F frames use F + min(n_step, F) frames. The successor starts at frame_offsets[row].
+    /// A plain column holds the current and successor observations, in that order.
+    FrameTransition {
+        frame_offsets: &'a mut [u8],
         terminateds: &'a mut [f32],
     },
     /// `length` consecutive steps with their own rewards. Past an episode end, or past the newest
@@ -46,6 +52,21 @@ pub enum Outcome<'a> {
         terminateds: &'a mut [bool],
         filled: &'a mut [bool],
     },
+}
+
+impl Outcome<'_> {
+    /// Number of steps returned, independent of the observation layout.
+    pub(crate) fn steps(&self) -> usize {
+        match self {
+            Self::Transition { .. } | Self::FrameTransition { .. } => 1,
+            Self::Sequence { length, .. } | Self::FrameSequence { length, .. } => *length,
+        }
+    }
+
+    pub(crate) fn compact(&self) -> bool {
+        use Outcome::{FrameSequence, FrameTransition};
+        matches!(self, FrameTransition { .. } | FrameSequence { .. })
+    }
 }
 
 /// Splits `buffer`, holding `rows` rows, after its first `count` rows.
@@ -73,6 +94,13 @@ impl<'a> WindowRows<'a> {
                 terminateds,
             } => Outcome::Transition {
                 next_observations: take_columns(next_observations),
+                terminateds: take_rows(terminateds, rows, count),
+            },
+            Outcome::FrameTransition {
+                frame_offsets,
+                terminateds,
+            } => Outcome::FrameTransition {
+                frame_offsets: take_rows(frame_offsets, rows, count),
                 terminateds: take_rows(terminateds, rows, count),
             },
             Outcome::Sequence {
@@ -120,8 +148,13 @@ impl RingStore {
         let actions = select(out.actions, rows, range.clone());
         let rewards = select(out.rewards, rows, range.clone());
         // Frames of the stack being rebuilt; reused across rows.
-        let mut frames = Vec::with_capacity(self.config.window.past_obs);
-        let (length, stack_frames, terminateds, filled) = match &mut out.outcome {
+        let compact = out.outcome.compact();
+        let mut frames = if compact {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.config.window.past_obs)
+        };
+        let (length, terminateds, filled) = match &mut out.outcome {
             Outcome::Transition {
                 next_observations,
                 terminateds,
@@ -143,25 +176,51 @@ impl RingStore {
                         self.write_successor(column, slot as usize, target, &mut frames, dst);
                     }
                 }
-                self.actions.gather_rows(slots, actions);
                 let terminateds = select(terminateds, rows, range);
-                for ((&slot, reward), terminated) in slots.iter().zip(rewards).zip(terminateds) {
-                    let meta = &self.meta[slot as usize];
-                    *reward = meta.nstep_reward;
-                    *terminated = f32::from(meta.nstep_done);
+                self.gather_returns(slots, actions, rewards, terminateds);
+                return;
+            }
+            Outcome::FrameTransition {
+                frame_offsets,
+                terminateds,
+            } => {
+                let offsets = select(frame_offsets, rows, range.clone());
+                for ((row, &slot), offset) in range.clone().zip(slots).zip(offsets) {
+                    let slot = slot as usize;
+                    let target = self.meta[slot].target_slot;
+                    // Only an episode boundary can shorten an already settled window.
+                    let steps = if target == TARGET_BOUNDARY {
+                        let (_, last) = self.boundaries.lookup(slot);
+                        (self.meta[last].abs_step - self.meta[slot].abs_step) as usize + 1
+                    } else {
+                        self.config.n_step
+                    };
+                    *offset = steps.min(self.config.window.past_obs) as u8;
+                    for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
+                        let dst = select(buffer, rows, row..row + 1);
+                        if let Some(layout) = column.stack {
+                            self.write_frame_window(column, layout, slot, steps, dst);
+                        } else {
+                            let (current, next) = dst.split_at_mut(column.bytes());
+                            current.copy_from_slice(column.rows.read_row(slot));
+                            self.write_successor(column, slot, target, &mut frames, next);
+                        }
+                    }
                 }
+                let terminateds = select(terminateds, rows, range);
+                self.gather_returns(slots, actions, rewards, terminateds);
                 return;
             }
             Outcome::Sequence {
                 length,
                 terminateds,
                 filled,
-            } => (*length, true, terminateds, filled),
-            Outcome::FrameSequence {
+            }
+            | Outcome::FrameSequence {
                 length,
                 terminateds,
                 filled,
-            } => (*length, false, terminateds, filled),
+            } => (*length, terminateds, filled),
         };
         let lengths: Vec<_> = slots
             .iter()
@@ -169,35 +228,11 @@ impl RingStore {
             .collect();
         for (column, buffer) in self.observations.iter().zip(&mut out.observations) {
             let dst = select(buffer, rows, range.clone());
-            if !stack_frames && let Some(layout) = column.stack {
-                debug_assert_eq!(layout.frames, self.config.window.past_obs);
-                let frame_bytes = column.rows.row_bytes();
-                let total_frames = length + layout.frames;
-                let sequences = dst.chunks_exact_mut(total_frames * frame_bytes);
+            if compact && let Some(layout) = column.stack {
+                let bytes = (length + layout.frames) * column.rows.row_bytes();
+                let sequences = dst.chunks_exact_mut(bytes);
                 for ((&slot, &len), dst) in slots.iter().zip(&lengths).zip(sequences) {
-                    let mut cursor = 0;
-                    for frame in self.stack_frames(column, slot as usize) {
-                        dst[cursor..cursor + frame_bytes].copy_from_slice(frame);
-                        cursor += frame_bytes;
-                    }
-                    for step in 1..len {
-                        let next = self.later(slot as usize, step);
-                        dst[cursor..cursor + frame_bytes]
-                            .copy_from_slice(column.rows.read_row(next));
-                        cursor += frame_bytes;
-                    }
-                    let last = self.later(slot as usize, len - 1);
-                    self.write_successor_frame(
-                        column,
-                        layout,
-                        last,
-                        self.step_target(last),
-                        &mut dst[cursor..cursor + frame_bytes],
-                    );
-                    let final_frame = cursor..cursor + frame_bytes;
-                    for padding in len + layout.frames..total_frames {
-                        dst.copy_within(final_frame.clone(), padding * frame_bytes);
-                    }
+                    self.write_frame_window(column, layout, slot as usize, len, dst);
                 }
                 continue;
             }
@@ -235,6 +270,52 @@ impl RingStore {
                 terminateds[at] = self.meta[slot].flags & FLAG_TERMINATED != 0;
                 filled[at] = step < len;
             }
+        }
+    }
+
+    fn gather_returns(
+        &self,
+        slots: &[u32],
+        actions: &mut [u8],
+        rewards: &mut [f32],
+        terminateds: &mut [f32],
+    ) {
+        self.actions.gather_rows(slots, actions);
+        for ((&slot, reward), terminated) in slots.iter().zip(rewards).zip(terminateds) {
+            let meta = &self.meta[slot as usize];
+            *reward = meta.nstep_reward;
+            *terminated = f32::from(meta.nstep_done);
+        }
+    }
+
+    /// The initial stack followed by the newest frames through the final successor. Sequences
+    /// have room for every step. Transitions only need the suffix that completes the next stack.
+    fn write_frame_window(
+        &self,
+        column: &ObservationColumn,
+        layout: FrameLayout,
+        slot: usize,
+        steps: usize,
+        dst: &mut [u8],
+    ) {
+        debug_assert_eq!(layout.frames, self.config.window.past_obs);
+        let bytes = column.rows.row_bytes();
+        let (initial, tail) = dst.split_at_mut(layout.frames * bytes);
+        let frames = self.stack_frames(column, slot);
+        for (dst, frame) in initial.chunks_exact_mut(bytes).zip(frames) {
+            dst.copy_from_slice(frame);
+        }
+        let count = steps.min(tail.len() / bytes);
+        let (real, padding) = tail.split_at_mut(count * bytes);
+        let (middle, successor) = real.split_at_mut((count - 1) * bytes);
+        for (index, frame) in middle.chunks_exact_mut(bytes).enumerate() {
+            let next = self.later(slot, steps - count + 1 + index);
+            frame.copy_from_slice(column.rows.read_row(next));
+        }
+        let last = self.later(slot, steps - 1);
+        self.write_successor_frame(column, layout, last, self.step_target(last), successor);
+        for frame in padding.chunks_exact_mut(bytes) {
+            frame.copy_from_slice(successor);
         }
     }
 

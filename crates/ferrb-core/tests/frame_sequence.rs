@@ -6,13 +6,15 @@
 
 mod common;
 
-use common::{FRAMES, Harness, PIXELS, Recorded, config};
+use common::{FRAMES, Harness, PIXELS, Recorded, Streams, config, world};
+use ferrb_core::replay::{BatchRows, Replay};
 use ferrb_core::ring::RingConfig;
 use ferrb_core::schema::{ColumnSpec, PadPolicy, StorageMode};
 use ferrb_core::window::{Outcome, WindowRows};
 
 /// Owned buffers for `Outcome::FrameSequence`, pre-filled with sentinel bytes so any missed write
 /// is caught immediately.
+#[derive(PartialEq)]
 struct FrameBuffers {
     rows: usize,
     length: usize,
@@ -207,4 +209,116 @@ fn unstacked_frame_sequences_match_the_reference() {
             }
         }
     }
+}
+
+/// Author: Codex. Compare both compact transition endpoints to the uncompressed history,
+/// including early boundaries, masked workers, skipped frames and disjoint n-step stacks.
+#[test]
+fn compact_transitions_preserve_both_endpoints() {
+    for n_step in [1, 3, FRAMES, FRAMES + 3] {
+        for padding in [PadPolicy::RepeatFirst, PadPolicy::Zero] {
+            let mut cfg = config(3, 16, true, n_step, None, StorageMode::LinkedRing);
+            cfg.window.pad_past = padding;
+            let mut harness = Harness::new(cfg, 42);
+            for _ in 0..80 {
+                harness.step();
+                check_transitions(&harness);
+            }
+        }
+    }
+}
+
+fn check_transitions(harness: &Harness) {
+    let (ring, reference) = (&harness.ring, &harness.streams.reference);
+    let picks: Vec<_> = harness
+        .held()
+        .filter(|&(worker, step, _)| reference.is_ready(worker, step))
+        .collect();
+    let rows = picks.len();
+    if rows == 0 {
+        return;
+    }
+    let slots: Vec<_> = picks.iter().map(|&(.., slot)| slot as u32).collect();
+    let stride = (FRAMES + FRAMES.min(reference.config.n_step)) * PIXELS;
+    let state_bytes = reference.config.observations[1].row_bytes();
+    let mut pixels = vec![0xaa; rows * stride];
+    let mut state = vec![0xaa; rows * state_bytes * 2];
+    let mut offsets = vec![0; rows];
+    let mut actions = vec![0; rows * size_of::<i64>()];
+    let mut rewards = vec![0.0; rows];
+    let mut terminateds = vec![0.0; rows];
+    {
+        let mut out = WindowRows {
+            rows,
+            observations: vec![&mut pixels, &mut state],
+            actions: &mut actions,
+            rewards: &mut rewards,
+            outcome: Outcome::FrameTransition {
+                frame_offsets: &mut offsets,
+                terminateds: &mut terminateds,
+            },
+        };
+        let (head, tail) = slots.split_at(rows / 3);
+        if !head.is_empty() {
+            ring.gather(head, &mut out.split_first(head.len()), 0);
+        }
+        let mid = tail.len() / 2;
+        ring.gather(&tail[mid..], &mut out, mid);
+        ring.gather(&tail[..mid], &mut out, 0);
+    }
+    for (row, &(worker, step, _)) in picks.iter().enumerate() {
+        let window = reference.window(worker, step);
+        let history = &reference.workers[worker];
+        let current = &history[step].step;
+        let next = &history[window.last].step.next_observation;
+        let offset = (window.last + 1 - step).min(FRAMES);
+        let frames = &pixels[row * stride..(row + 1) * stride];
+        assert_eq!(usize::from(offsets[row]), offset);
+        assert_eq!(stack_window(frames, 0), current.observation[0]);
+        assert_eq!(stack_window(frames, offset), next[0]);
+        let end = (FRAMES + offset) * PIXELS;
+        for pad in frames[end..].chunks_exact(PIXELS) {
+            assert_eq!(pad, &frames[end - PIXELS..end]);
+        }
+        let at = 2 * row * state_bytes;
+        assert_eq!(&state[at..at + state_bytes], &current.observation[1]);
+        assert_eq!(&state[at + state_bytes..at + 2 * state_bytes], &next[1]);
+        let at = row * size_of::<i64>();
+        let action = current.action.to_le_bytes();
+        assert_eq!(&actions[at..at + size_of::<i64>()], &action);
+        assert_eq!(terminateds[row], f32::from(u8::from(window.done)));
+        assert!((f64::from(rewards[row]) - window.reward).abs() < 1e-6);
+    }
+}
+
+/// Author: Codex. Exercise the parallel path with over two MiB of compact observations.
+/// Changing the number of gather threads must leave each worker's pixels and labels intact.
+#[test]
+fn compact_sequences_are_independent_of_thread_count() {
+    let draw = |threads| {
+        let ring = config(3, 64, true, 3, None, StorageMode::LinkedRing);
+        let mut cfg = world::config(3, 2, 3 * 64, None);
+        cfg.observations = ring.observations.clone();
+        cfg.window = ring.window;
+        let replay = Replay::new(cfg).unwrap();
+        let mut streams = Streams::new(ring, 7);
+        for _ in 0..90 {
+            streams.step().feed(|step| replay.add(0, step)).unwrap();
+        }
+        let cfg = replay.config();
+        let mut out = FrameBuffers::new(2048, &cfg.observations, &cfg.action, 64);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let batch = BatchRows {
+                window: out.window_rows(),
+                priority: None,
+            };
+            replay.sample(0.4, true, batch).unwrap();
+        });
+        out
+    };
+    assert!(draw(1) == draw(3));
 }

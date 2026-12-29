@@ -50,11 +50,11 @@ pub(crate) struct Request {
 impl Request {
     fn new(
         batch_size: i64,
-        length: Option<i64>,
+        length: Option<(i64, &str)>,
         beta: f64,
         uniform: bool,
         stack_frames: bool,
-        rebuilds_frames: bool,
+        compress_observations: bool,
     ) -> PyResult<Self> {
         let at_least_one = |value, name| match count(value, name)? {
             0 => Err(PyValueError::new_err(format!("{name} must be at least 1"))),
@@ -66,19 +66,12 @@ impl Request {
             )));
         }
         let length = length
-            .map(|length| at_least_one(length, "length"))
+            .map(|(value, name)| at_least_one(value, name))
             .transpose()?;
-        if !stack_frames {
-            if length.is_none() {
-                return Err(PyValueError::new_err(
-                    "stack_frames=False requires sequence_length",
-                ));
-            }
-            if !rebuilds_frames {
-                return Err(PyValueError::new_err(
-                    "stack_frames=False requires compress_observations=True",
-                ));
-            }
+        if !stack_frames && !compress_observations {
+            return Err(PyValueError::new_err(
+                "stack_frames=False requires compress_observations=True",
+            ));
         }
         Ok(Self {
             rows: at_least_one(batch_size, "batch_size")?,
@@ -129,6 +122,8 @@ fn observation_spec(
 #[pyclass(frozen, subclass, module = "ferrb")]
 pub(crate) struct ReplayBuffer {
     replay: Replay,
+    // With n_frames=1 the requested compression leaves the stored columns unchanged.
+    compress_observations: bool,
     observation_keys: Vec<Py<PyString>>,
     observations: Vec<Column>,
     action: Column,
@@ -152,20 +147,19 @@ impl ReplayBuffer {
         BatchPool::new(
             py,
             &self.observations,
-            &self.replay.config().observations,
+            self.replay.config(),
             &self.action,
             kind,
             slots,
         )
     }
 
-    /// Draws a batch into arrays of `pool`. `detach` releases the GIL whatever the size.
+    /// Direct and prefetched draws use the same threshold to release the GIL.
     pub(crate) fn draw<'py>(
         &self,
         py: Python<'py>,
         pool: &BatchPool,
         request: &Request,
-        detach: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let &Request {
             rows,
@@ -175,7 +169,8 @@ impl ReplayBuffer {
         } = request;
         let mut batch = pool.take(py, rows, &self.memory)?;
         let output = batch.as_rows();
-        let sampled = if detach || rows >= DETACH_ROWS || self.replay.rebuilds_frames() {
+        let rebuilds = request.stack_frames && self.replay.rebuilds_frames();
+        let sampled = if rows >= DETACH_ROWS || rebuilds {
             py.detach(|| self.replay.sample(beta, uniform, output))
         } else {
             self.replay.sample(beta, uniform, output)
@@ -187,7 +182,7 @@ impl ReplayBuffer {
     fn draw_pooled<'py>(&self, py: Python<'py>, request: &Request) -> PyResult<Bound<'py, PyDict>> {
         let kind = self.kind(request);
         let pool = self.pools.get(kind, || self.new_pool(py, kind, pool::KEPT));
-        self.draw(py, &pool, request, false)
+        self.draw(py, &pool, request)
     }
 
     fn observation_rows<'py>(
@@ -394,6 +389,7 @@ impl ReplayBuffer {
         })?;
         Ok(Self {
             replay,
+            compress_observations,
             observation_keys,
             observations,
             action,
@@ -498,13 +494,14 @@ impl ReplayBuffer {
         self.record(py, worker, 1, &step)
     }
 
-    #[pyo3(signature = (batch_size, beta = 0.4, *, uniform = false))]
+    #[pyo3(signature = (batch_size, beta = 0.4, *, uniform = false, stack_frames = true))]
     fn sample<'py>(
         &self,
         py: Python<'py>,
         batch_size: i64,
         beta: f64,
         uniform: bool,
+        stack_frames: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.draw_pooled(
             py,
@@ -513,8 +510,8 @@ impl ReplayBuffer {
                 None,
                 beta,
                 uniform,
-                true,
-                self.replay.rebuilds_frames(),
+                stack_frames,
+                self.compress_observations,
             )?,
         )
     }
@@ -533,11 +530,11 @@ impl ReplayBuffer {
             py,
             &Request::new(
                 batch_size,
-                Some(length),
+                Some((length, "length")),
                 beta,
                 uniform,
                 stack_frames,
-                self.replay.rebuilds_frames(),
+                self.compress_observations,
             )?,
         )
     }
@@ -583,11 +580,11 @@ impl ReplayBuffer {
         let (py, buffer) = (slf.py(), slf.get());
         let request = Request::new(
             batch_size,
-            sequence_length,
+            sequence_length.map(|value| (value, "sequence_length")),
             beta,
             uniform,
             stack_frames,
-            buffer.replay.rebuilds_frames(),
+            buffer.compress_observations,
         )?;
         let depth = match count(depth, "depth")? {
             0 => return Err(PyValueError::new_err("depth must be at least 1")),

@@ -77,6 +77,8 @@ class ReplayBuffer:
             compress_observations: Store one frame per step of every image observation
                 ``(H, W, C * n_frames)`` and rebuild the stacks in ``sample``. The stacks must hold
                 the oldest frame first and start by repeating the reset frame, as Gymnasium's do.
+            n_frames: Number of frames per stack, from 1 through 255. With one frame the
+                stored columns are unchanged and compact sampling still works.
             storage_mode: ``"linked_ring"`` stores each observation once. ``"explicit_next"`` stores
                 ``nxtobs_t`` as well, for data whose steps do not follow each other.
             reuse_pool: Write new batches over the arrays of earlier ones that nobody refers to any
@@ -137,7 +139,12 @@ class ReplayBuffer:
         """
 
     def sample(
-        self, batch_size: int, beta: float = 0.4, *, uniform: bool = False
+        self,
+        batch_size: int,
+        beta: float = 0.4,
+        *,
+        uniform: bool = False,
+        stack_frames: bool = True,
     ) -> dict[str, Any]:
         """Draw ``batch_size`` transitions, with replacement.
 
@@ -145,6 +152,14 @@ class ReplayBuffer:
         and ``rewards`` and ``terminateds`` (float32 ``(B, 1)``). Batches drawn by priority add
         ``weights`` (float32 ``(B,)``, importance weights to the power of ``beta``) and ``indexes``
         (uint64 ``(B,)``). ``uniform=True`` ignores the priorities and returns neither.
+
+        With ``stack_frames=False`` (requires ``compress_observations=True``), ``obses`` holds
+        both endpoints and ``nxtobses`` is omitted. An image stack of F frames becomes
+        ``(B, F + min(n_step, F), H, W, C)`` in its original dtype. Take F frames starting at
+        zero for the current stack and at ``frame_offsets[b]`` for its successor. This uint8
+        ``(B,)`` array gives the actual step count capped at F, including at truncation.
+        Disjoint stacks omit the gap. Unused tail frames repeat the final frame. Other
+        columns hold a current and successor pair ``(B, 2, *shape)``.
         """
 
     def sample_sequences(
@@ -211,8 +226,8 @@ class ReplayBuffer:
         draws in between the calls of others, runs with the same seed may differ.
 
         Args:
-            stack_frames: Passed to `sample_sequences`; ``False`` requires both
-                ``sequence_length`` and ``compress_observations=True``.
+            stack_frames: Passed to `sample` or `sample_sequences`. ``False`` requires
+                ``compress_observations=True``.
             depth: Batches drawn ahead at most, the one in progress included.
             transform: Called in the thread with every batch, and its result is what the iterator
                 returns, e.g. ``jax.device_put``. Leave out ``indexes`` when the batch moves to a

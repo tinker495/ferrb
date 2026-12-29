@@ -13,7 +13,7 @@ use crate::rng::StreamRng;
 use crate::router::{PrioritizedRouter, ShardRouter, UniformRouter};
 use crate::schema::{ColumnSpec, StorageMode, WindowSpec};
 use crate::shard::{Shard, SlotIndex};
-use crate::window::{Outcome, WindowRows};
+use crate::window::WindowRows;
 
 /// Batches from this size on may be gathered in parallel, as may all that rebuild frame stacks.
 const PARALLEL_BATCH: usize = 512;
@@ -385,19 +385,6 @@ impl Replay {
             .fetch_max(priority.to_bits(), Ordering::Relaxed);
     }
 
-    fn row_bytes(&self, outcome: &Outcome<'_>) -> usize {
-        match outcome {
-            Outcome::Transition { .. } => self.observation_bytes * 2,
-            Outcome::Sequence { length, .. } => self.observation_bytes * (length + 1),
-            Outcome::FrameSequence { length, .. } => self
-                .config
-                .observations
-                .iter()
-                .map(|spec| spec.row_bytes() * (length + spec.stack_len()))
-                .sum(),
-        }
-    }
-
     /// Fills `out` with a batch, drawn by priority unless it is `uniform` or the buffer has none.
     /// `beta` only matters for the weights of the former. Called from one thread, the same seed
     /// and history give the same batch bit for bit, however many threads gather it.
@@ -415,8 +402,17 @@ impl Replay {
             &PrioritizedRouter
         };
         let batch_size = out.window.rows;
-        // Observation bytes of one row: transitions hold two of them.
-        let row_bytes = self.row_bytes(&out.window.outcome);
+        // Chunk numbers seed the random streams. Keep the same partition for both layouts,
+        // but decide whether to use threads from the bytes we will actually copy.
+        let outcome = &out.window.outcome;
+        let row_bytes = self.observation_bytes * (outcome.steps() + 1);
+        let compact = outcome.compact();
+        let output_bytes = if compact {
+            let columns = &out.window.observations;
+            columns.iter().map(|column| column.len()).sum()
+        } else {
+            batch_size * row_bytes
+        };
         let summaries: Vec<_> = self.shards.iter().map(Shard::summary).collect();
         if summaries.iter().all(|summary| summary.ready_count == 0) {
             return Err(EmptyReplay);
@@ -455,8 +451,8 @@ impl Replay {
                 )
             })
             .collect();
-        let tasks = batch_size * row_bytes / TASK_BYTES;
-        if tasks > 1 && (batch_size >= PARALLEL_BATCH || self.rebuilds_frames()) {
+        let tasks = output_bytes / TASK_BYTES;
+        if tasks > 1 && (batch_size >= PARALLEL_BATCH || (!compact && self.rebuilds_frames())) {
             // No task holds a lock while it waits for others, so a waiting writer cannot
             // deadlock with them.
             let task_chunks = chunks.len().div_ceil(tasks);

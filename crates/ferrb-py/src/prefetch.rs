@@ -50,7 +50,7 @@ impl Job {
 
     fn next_batch(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let buffer = self.buffer.get();
-        let batch = buffer.draw(py, &self.pool, &self.request, true)?;
+        let batch = buffer.draw(py, &self.pool, &self.request)?;
         match &self.transform {
             Some(transform) => transform.call1(py, (batch,)),
             None => Ok(batch.into_any().unbind()),

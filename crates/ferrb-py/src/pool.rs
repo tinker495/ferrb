@@ -7,8 +7,7 @@
 use std::slice;
 use std::sync::Arc;
 
-use ferrb_core::replay::{BatchRows, PriorityRows};
-use ferrb_core::schema::ColumnSpec;
+use ferrb_core::replay::{BatchRows, PriorityRows, ReplayConfig};
 use ferrb_core::window::{self, WindowRows};
 use numpy::npyffi::flags::NPY_ARRAY_CARRAY;
 use numpy::prelude::*;
@@ -33,7 +32,7 @@ const KINDS: usize = 8;
 pub(crate) struct BatchKind {
     /// `Some` is for sequences of that many transitions.
     pub(crate) length: Option<usize>,
-    /// Whether frame-stacked image sequences are rebuilt into interleaved stacks.
+    /// Whether to rebuild interleaved stacks for this batch.
     pub(crate) stack_frames: bool,
     /// Drawn by priority, and thus with weights and indexes.
     pub(crate) weighted: bool,
@@ -161,6 +160,10 @@ impl<T> Outputs<T> {
                 nxtobses,
                 terminateds,
             } => (nxtobses.as_slice(), [Some(terminateds), None]),
+            Outcome::FrameTransition {
+                terminateds,
+                frame_offsets,
+            } => (&[][..], [Some(terminateds), Some(frame_offsets)]),
             Outcome::Sequence {
                 terminateds,
                 filled,
@@ -182,6 +185,10 @@ enum Outcome<T> {
         nxtobses: Vec<T>,
         terminateds: T,
     },
+    FrameTransition {
+        frame_offsets: T,
+        terminateds: T,
+    },
     Sequence {
         stack_frames: bool,
         terminateds: T,
@@ -201,7 +208,7 @@ impl BatchPool {
     pub(crate) fn new(
         py: Python<'_>,
         observations: &[Column],
-        specs: &[ColumnSpec],
+        config: &ReplayConfig,
         action: &Column,
         kind: BatchKind,
         slots: usize,
@@ -217,32 +224,39 @@ impl BatchPool {
         let stacked = |axes: &[usize]| observations.iter().map(|c| column(axes, c)).collect();
         let single = dtype::<f32>(py);
         let boolean = dtype::<bool>(py);
-        let (obses, actions, rewards, outcome) = match kind.length {
-            None => (
-                stacked(&[]),
-                column(&[], action),
-                pool(&single, &[1], &[]),
-                Outcome::Transition {
-                    nxtobses: stacked(&[]),
-                    terminateds: pool(&single, &[1], &[]),
-                },
-            ),
-            Some(length) => (
-                if kind.stack_frames {
-                    stacked(&[length + 1])
+        let obses = if kind.stack_frames {
+            match kind.length {
+                Some(length) => stacked(&[length + 1]),
+                None => stacked(&[]),
+            }
+        } else {
+            observations
+                .iter()
+                .zip(&config.observations)
+                .map(|(column, spec)| {
+                    let frames = spec.stack_len();
+                    let tail = kind.length.unwrap_or(config.n_step.min(frames));
+                    pool(column.dtype.bind(py), &[frames + tail], &spec.shape)
+                })
+                .collect()
+        };
+        let (actions, rewards, outcome) = match kind.length {
+            None => {
+                let terminateds = pool(&single, &[1], &[]);
+                let outcome = if kind.stack_frames {
+                    Outcome::Transition {
+                        nxtobses: stacked(&[]),
+                        terminateds,
+                    }
                 } else {
-                    observations
-                        .iter()
-                        .zip(specs)
-                        .map(|(column, spec)| {
-                            pool(
-                                column.dtype.bind(py),
-                                &[length + spec.stack_len()],
-                                &spec.shape,
-                            )
-                        })
-                        .collect()
-                },
+                    Outcome::FrameTransition {
+                        frame_offsets: pool(&dtype::<u8>(py), &[], &[]),
+                        terminateds,
+                    }
+                };
+                (column(&[], action), pool(&single, &[1], &[]), outcome)
+            }
+            Some(length) => (
                 column(&[length], action),
                 pool(&single, &[length], &[]),
                 Outcome::Sequence {
@@ -292,6 +306,13 @@ impl BatchPool {
                         terminateds,
                     } => Outcome::Transition {
                         nxtobses: take_all(nxtobses)?,
+                        terminateds: take(terminateds)?,
+                    },
+                    Outcome::FrameTransition {
+                        frame_offsets,
+                        terminateds,
+                    } => Outcome::FrameTransition {
+                        frame_offsets: take(frame_offsets)?,
                         terminateds: take(terminateds)?,
                     },
                     Outcome::Sequence {
@@ -368,6 +389,13 @@ impl<'py> Batch<'py> {
                         next_observations: nxtobses.iter_mut().map(OutputArray::bytes).collect(),
                         terminateds: terminateds.elements(),
                     },
+                    Outcome::FrameTransition {
+                        frame_offsets,
+                        terminateds,
+                    } => window::Outcome::FrameTransition {
+                        frame_offsets: frame_offsets.bytes(),
+                        terminateds: terminateds.elements(),
+                    },
                     Outcome::Sequence {
                         stack_frames,
                         terminateds,
@@ -430,6 +458,13 @@ impl<'py> Batch<'py> {
                 terminateds,
             } => {
                 batch.set_item(intern!(py, "nxtobses"), observations(nxtobses)?)?;
+                batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
+            }
+            Outcome::FrameTransition {
+                frame_offsets,
+                terminateds,
+            } => {
+                batch.set_item(intern!(py, "frame_offsets"), frame_offsets.0)?;
                 batch.set_item(intern!(py, "terminateds"), terminateds.0)?;
             }
             Outcome::Sequence {

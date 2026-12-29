@@ -101,7 +101,7 @@ The [type stubs](python/ferrb/__init__.pyi) document every argument. Batches are
 
 | Key | `sample` | `sample_sequences` |
 | --- | --- | --- |
-| `obses` | dict of `(B, *obs)` | dict of `(B, K + 1, *obs)` (or `(B, K + n_frames, H, W, C)` with `stack_frames=False`) |
+| `obses` | dict of `(B, *obs)` | dict of `(B, K + 1, *obs)` |
 | `nxtobses` | dict of `(B, *obs)` | – |
 | `actions` | `(B, *action)` | `(B, K, *action)` |
 | `rewards` | `float32 (B, 1)` | `float32 (B, K)` |
@@ -110,6 +110,23 @@ The [type stubs](python/ferrb/__init__.pyi) document every argument. Batches are
 | `weights`, `indexes` (drawn by priority) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
 With `reuse_pool=True`, the default, later batches are written over the arrays of earlier ones, but only once nothing refers to them any more.
+
+### Sampling individual frames
+
+With `compress_observations=True`, pass `stack_frames=False` to `sample`, `sample_sequences` or `prefetch` to build stacks on the learner. The default layout above still applies when you omit it. Let `F = n_frames` and `C` be the channels per frame. Dtypes, actions, rewards, termination flags and priority outputs stay the same.
+
+| Compact output | `sample(B)` | `sample_sequences(B, K)` |
+| --- | --- | --- |
+| `obses` image | `(B, F + min(n_step, F), H, W, C)` | `(B, K + F, H, W, C)` |
+| `obses` other column | `(B, 2, *obs)` for current and successor | `(B, K + 1, *obs)` |
+| `frame_offsets` | `uint8 (B,)` | – |
+| `nxtobses` | – | – |
+
+For a transition, read `F` frames starting at 0 and at `int(batch["frame_offsets"][b])` in row `b`. Four-frame stacks one step apart occupy five frame positions. If termination or truncation cuts the return after `k` steps, the successor starts at `min(k, F)`. Disjoint stacks sit side by side with the gap removed. The offset is a position in the array, so it cannot tell you the elapsed time for long returns.
+
+For a sequence, read `F` frames at each position from 0 through `int(batch["filled"][b].sum())`, inclusive. The last position gives the final successor. Both layouts repeat its newest frame in unused positions. To reconstruct a padded sequence of whole stacks, clamp the start position to that last valid position. With `F = 1`, each observation is already one frame.
+
+Given a row of single frames, reconstruct the stack at position `i` in oldest-first channel order with `np.concatenate(list(row[i : i + F]), axis=-1)`.
 
 ### Upgrading from v0.1
 
