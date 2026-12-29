@@ -2,7 +2,7 @@
 
 This document describes how `ferrb` stores, samples and hands out data, and which properties every change must preserve. For installation and usage, see the [README](../README.md); for engineering rules, see [AGENTS.md](../AGENTS.md).
 
-The original specification survives in Korean as [docs/ko/SPEC.md](ko/SPEC.md), with the changes of v0.2 in its section 8. Comments in tests and benchmarks that cite a "SPEC" section use its numbering: section 4 is the [Python contract](#python-boundary), and section 6.2 holds the [performance gates](#performance-gates). Where the two documents differ, this one applies.
+The original specification survives in Korean as [docs/ko/SPEC.md](ko/SPEC.md), with the changes of v0.2 in section 8 and series sampling in section 9. Comments in tests and benchmarks that cite a "SPEC" section use its numbering: section 4 is the [Python contract](#python-boundary), and section 6.2 holds the [performance gates](#performance-gates). Where the two documents differ, this one applies.
 
 ## Layers
 
@@ -16,7 +16,7 @@ The core reads and writes plain byte slices and is `#![forbid(unsafe_code)]`. It
 
 | Core module | Contents |
 | --- | --- |
-| `schema` | `DType`, `ColumnSpec`, `WindowSpec`, `StorageMode`, `PadPolicy` |
+| `schema` | `DType`, `ColumnSpec`, `SeriesSpec`, `WindowSpec`, `StorageMode`, `PadPolicy` |
 | `storage` | `ColumnStore` and its in-memory implementation, `MemoryColumn` |
 | `ring` | `SlotMeta`, per-worker rings, deferred n-step returns, episode boundaries |
 | `frames`, `window` | Frame stack layout; rebuilding transitions, stacks and sequences |
@@ -40,7 +40,7 @@ The core reads and writes plain byte slices and is `#![forbid(unsafe_code)]`. It
 Each observation key and the action form a column of fixed-size rows behind the `ColumnStore` trait. `MemoryColumn` starts on a 64-byte boundary and leaves its pages untouched until they are written, so an unfilled buffer costs no resident memory.
 
 - `linked_ring`, the default, stores each observation once. The next observation is the following slot, the worker's newest observation (the *worker tip*), or a separate boundary row kept for an episode end.
-- `explicit_next` also stores the next observation of every slot, for data whose steps do not follow each other. It cannot be combined with frame stack compression.
+- `explicit_next` also stores the next observation of every slot, for data whose steps do not follow each other. With frame compression, the same stack continuity checks apply. Only the newest frame of each successor is stored explicitly. Its preceding frames come from the validated stack of the last step in the window.
 
 The reward of every single step has a column of its own. It takes 4 MB per million steps and lets sequences return raw rewards from a buffer whose transitions span several steps.
 
@@ -72,6 +72,12 @@ Both draw from the same ready slots, in proportion to the priorities if the buff
 
 `alpha=None`, the default, builds no trees. Arguments that only make sense with priorities are then rejected.
 
+### Series layout
+
+`series_spec` and the array pool use the same core `SeriesSpec` for each column. `sample_series` draws the same transitions or sequences into `obs_series` with a time axis after the batch axis. [The layout table](../README.md#observation-series) gives the shapes.
+
+A linked one-step transition shares the overlap between its two stacks. Every other transition stores both endpoints at fixed positions, even at a shortened n-step boundary. Sequences store the initial stack and one new frame per step, repeating the last frame after the final successor. The first `filled.sum() + 1` windows of a row are valid. Clamp later window starts to the last valid one to repeat the entire final stack.
+
 ### Priority trees
 
 `SumTree8` and `MinTree8` are 8-ary `f64` trees whose nodes fill exactly one 64-byte cache line. An update recomputes each ancestor from its eight children. It never propagates differences, because those would accumulate rounding error. Inactive slots hold `0.0` in the sum tree and infinity in the min tree.
@@ -85,7 +91,7 @@ Workers are divided over shards, `min(worker_size, 16)` by default. Each `Shard`
 `sample` works in three steps:
 
 1. A `ShardRouter` turns the summaries into one count per shard, by ready slots (`UniformRouter`) or by priority mass (`PrioritizedRouter`).
-2. The batch is cut into chunks. Each has its own random stream, derived from the seed and its index.
+2. The batch is cut into chunks using the equivalent stacked observation size for both layouts. Each chunk has its own random stream, derived from the seed and its index.
 3. Chunks draw slots and gather rows under shard read locks, on one thread or several.
 
 Batches from one calling thread therefore depend only on the seed and the history of calls, however many threads gather them.
@@ -136,21 +142,19 @@ Arguments are checked and converted once, in `ferrb-py`. Violations raise `Value
 
 - `add` and `update_priorities` release the GIL from 64 rows on. For less, handing it over costs more than the work.
 - `sample` and `sample_sequences` release it from 64 rows on, and for any batch that rebuilds frame stacks.
-- `Prefetcher` releases it whenever it waits, in its own thread and in the caller's.
+- `sample_series` releases it for at least 64 rows or at least 256 KiB of observation output across all columns.
+- Both `prefetch` and `prefetch_series` always release it during the core draw. `Prefetcher` also releases it whenever it waits, in its own thread and in the caller's.
 - No call acquires or releases the GIL while it holds a shard lock, so the two cannot deadlock.
 
 ### Parallel gathering
 
-Sampling uses `rayon` when both conditions hold:
-
-- the batch has at least 512 rows, or it rebuilds frame stacks;
-- its observations fill at least two tasks of 1 MiB each. Copying less takes no longer than waking a thread.
+Series draws and draws that rebuild frame stacks can use `rayon` at any row count once their actual observation output reaches 2 MiB. Other draws also require at least 512 rows. The sampler budgets at least 1 MiB of observation output per task and keeps the same seeded chunks regardless of thread count.
 
 ### `BatchPool`
 
 Filling the pages of a fresh batch costs more than computing it, so `BatchPool` keeps up to four arrays per output and writes over one whose `Py_REFCNT` is 1. Any view, buffer or zero-copy consumer such as JAX holds a reference and thereby protects its array. `reuse_pool=False` allocates every batch anew.
 
-A buffer keeps separate arrays for every kind of batch, that is for each combination of batch size, sequence length and presence of weights. It remembers the eight kinds used last and drops the arrays of older ones.
+Pool keys include the observation layout, sequence length and presence of weights. Each pool also checks the batch size before reuse. A buffer remembers the eight keys used last and drops the arrays of older ones.
 
 ### Batch memory
 
@@ -170,7 +174,7 @@ The reference count only protects a batch from consumers that hold a reference. 
 
 ### `Prefetcher`
 
-`prefetch` starts a thread that draws batches, passes them through `transform` and queues the results. Moving batches to a device there overlaps sampling and transfer with the learner's computation.
+Each call to `prefetch` or `prefetch_series` starts a thread that draws batches, passes them through `transform` and queues the results. Moving batches to a device there overlaps sampling and transfer with the learner's computation.
 
 - **Bound:** at most `depth` batches are drawn ahead, the one in progress included. The thread waits for room *before* it draws, so batches and priorities are no staler than that.
 - **Memory:** the thread has a pool of its own with `depth + 2` arrays per output. They cover the batches drawn ahead, the one in use, and the one before it, which most loops still refer to when they ask for the next.

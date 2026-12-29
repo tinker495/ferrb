@@ -344,3 +344,17 @@ Phase 1 코딩 중 아래 항목을 미리 구현하지 말되, 위에서 정의
 * **`allocator`:** 사용자 함수가 배열을 할당한다. shape, dtype, 연속성, 쓰기 가능 여부, 메모리 겹침을 검사하며, `pool_memory="pinned"`와 함께 쓸 수 없다.
 * **`BatchPool`:** 배치 크기, 시퀀스 길이, 가중치 유무의 조합마다 배열을 따로 두고, 최근에 쓴 8가지 조합만 보관한다.
 * **`Prefetcher`:** 백그라운드 스레드가 최대 `depth`개의 배치를 미리 뽑아 `transform`까지 적용한다. 전용 풀은 출력마다 배열을 `depth + 2`개 둔다. 소비자가 쓰는 배치와 직전 배치까지 고려한 개수다.
+
+## 9. 관측 시계열 API
+
+* `series_spec(*, sequence_length=None)`은 관측 키마다 `(window, next_offset)`을 반환한다. 버퍼가 비어 있어도 조회할 수 있고 난수 상태를 바꾸지 않는다.
+* `sample_series(batch_size, beta=0.4, *, sequence_length=None, uniform=False)`는 `obs_series`, `actions`, `rewards`, `terminateds`를 반환한다. 시퀀스에는 `filled`가 추가되고, 우선순위로 뽑은 배치에만 `weights`와 `indexes`가 추가된다.
+* `prefetch_series(batch_size, *, sequence_length=None, beta=0.4, uniform=False, depth=2, transform=None)`은 같은 배치를 별도 스레드에서 뽑는다. 큐와 오류 처리 방식은 8.3절을 따른다.
+
+[관측별 배열 모양](README.md#관측-시계열)은 코어의 `SeriesSpec`이 결정한다. 벡터와 비압축 관측은 창 크기가 1이고 압축 이미지는 `F = n_frames`다. 전이에서는 `linked_ring`의 1스텝 전이만 겹치는 프레임을 공유한다. 그 외에는 에피소드가 일찍 끝나도 두 창을 나란히 배치한다. `explicit_next`도 압축 시 프레임 연속성을 검사하며 다음 관측의 최신 프레임을 따로 저장한다.
+
+`sequence_length=K`(K ≥ 1)인 시퀀스는 초기 창에 프레임 K개를 이어 붙인다. 마지막 관측 뒤에는 마지막 프레임을 반복한다. 행마다 `filled`의 합까지 창을 옮기고 이후에는 마지막 유효 창을 사용한다.
+
+같은 시드와 호출 순서에서 같은 슬롯이 뽑히도록 두 형식 모두 기존 스택 기준으로 난수 청크를 나눈다. `sample_series`는 배치가 64행 이상이거나 관측 열의 실제 출력 크기 합계가 256 KiB 이상이면 GIL을 해제한다. `prefetch`와 `prefetch_series`는 코어에서 배치를 뽑는 동안 항상 GIL을 해제한다.
+
+시계열을 뽑거나 프레임 스택을 복원할 때는 관측 출력이 2 MiB 이상이면 행 수와 관계없이 `rayon`을 사용할 수 있다. 그 외에는 512행 이상이어야 한다. 각 작업에 관측 출력이 최소 1 MiB씩 돌아가도록 작업 수를 정한다. 메모리 풀은 관측 형식, 시퀀스 길이, 가중치 유무를 키로 구분하고 재사용 전에 배치 크기를 확인한다.

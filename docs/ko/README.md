@@ -87,6 +87,9 @@ buffer.update_priorities(batch["indexes"], td_errors)
 | `add_worker(worker_id, ...)` | worker 하나의 한 스텝을 기록한다. 여러 actor 스레드가 동시에 호출할 수 있다 |
 | `sample(batch_size)` | 전이를 뽑는다. DQN, SAC, TD3, Rainbow용 |
 | `sample_sequences(batch_size, length)` | `length`(`K`)스텝 시퀀스를 뽑는다. SPR, BBF용 |
+| `series_spec(*, sequence_length=None)` | 관측 키별 창 크기와 다음 관측의 시작 위치를 알려 준다 |
+| `sample_series(batch_size, beta=0.4, *, sequence_length=None, uniform=False)` | 관측마다 시간 축을 두고 전이나 시퀀스를 뽑는다 |
+| `prefetch_series(batch_size, ...)` | `prefetch`와 같은 옵션으로 시계열 배치를 미리 뽑는다 |
 | `update_priorities(indexes, priorities)` | 우선순위를 갱신한다 |
 | `prefetch(batch_size, ...)` | 백그라운드 스레드에서 두 종류의 배치를 미리 뽑는다 |
 
@@ -109,6 +112,35 @@ buffer.update_priorities(batch["indexes"], td_errors)
 | `weights`, `indexes` (우선순위로 뽑을 때) | `float32 (B,)`, `uint64 (B,)` | `float32 (B,)`, `uint64 (B,)` |
 
 기본값인 `reuse_pool=True`에서는 이후의 배치가 이전 배치의 배열을 덮어쓴다. 단, 그 배열을 아무도 참조하지 않을 때만 그렇게 한다.
+
+### 관측 시계열
+
+`sample_series`는 `obses`와 `nxtobses`를 `obs_series` 하나로 묶어 반환한다. 나머지 필드는 전이에서는 `sample`과 같고, `sequence_length=K`(K ≥ 1)를 주면 `sample_sequences`와 같다. 같은 시드로 한 스레드에서 같은 순서로 호출하면 같은 슬롯을 뽑는다. 첫 배치를 뽑기 전에도 `series_spec`을 조회할 수 있다.
+
+| 관측과 호출 방식 | `(window, next_offset)` | `obs_series`의 배열 모양 |
+| --- | --- | --- |
+| 관측 전체, 전이 | `(1, 1)` | `(B, 2, *shape)` |
+| 압축 이미지, `linked_ring`의 1스텝 전이 | `(F, 1)` | `(B, F + 1, H, W, C)` |
+| 압축 이미지, `n_step >= 2` 또는 `explicit_next` | `(F, F)` | `(B, 2 * F, H, W, C)` |
+| 관측 전체, 시퀀스 | `(1, None)` | `(B, K + 1, *shape)` |
+| 압축 이미지, 시퀀스 | `(F, None)` | `(B, K + F, H, W, C)` |
+
+벡터, 비압축 이미지, `n_frames=1`은 관측 전체가 한 항목이다. 압축 이미지는 `F = n_frames`이며 오래된 프레임부터 한 장씩 담는다. 에피소드가 일찍 끝나도 전이에서 다음 관측의 시작 위치는 관측 키마다 고정된다.
+
+```python
+spec = buffer.series_spec()
+batch = buffer.sample_series(32)
+for key, entries in batch["obs_series"].items():
+    window, start = spec[key]
+    current = entries[:, :window]
+    successor = entries[:, start : start + window]
+```
+
+`current`와 `successor`는 모두 창 축을 유지한다. 벡터의 모양은 `(B, 1, *shape)`이며 `current[:, 0]`으로 `(B, *shape)`를 얻는다.
+
+시퀀스는 두 호출에 같은 `sequence_length=K`를 준다. 스텝마다 창을 한 칸씩 옮기며 마지막 관측 뒤에는 마지막 프레임을 반복한다. 패딩된 스택까지 복원하려면 행 `b`의 스텝 `t`에서 창을 `min(t, int(batch["filled"][b].sum()))`부터 읽는다. 프레임 축을 채널 축 바로 앞으로 옮긴 뒤 두 축을 합치면 원래 이미지 스택이 된다.
+
+`prefetch_series`는 `sequence_length`, `beta`, `uniform`, `depth`, `transform`을 키워드 인자로 받는다. `prefetch`처럼 `with` 블록에서 사용한다.
 
 ### v0.1에서 옮기기
 

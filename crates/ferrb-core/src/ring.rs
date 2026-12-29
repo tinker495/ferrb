@@ -391,7 +391,11 @@ impl RingStore {
             let observation = column.select(observations, row);
             column.tip.write_row(worker, observation);
             if let Some(next) = &mut column.next {
-                next.write_row(slot, observation);
+                // The other frames are the suffix of this slot's validated stack.
+                match column.stack {
+                    Some(layout) => layout.extract_newest(observation, next.row_mut(slot)),
+                    None => next.write_row(slot, observation),
+                }
             }
         }
         let action_bytes = self.actions.row_bytes();
@@ -490,7 +494,10 @@ impl RingStore {
     /// Stack depth of a step whose frames continue the worker's newest slot.
     fn next_stack_depth(&self, worker: usize) -> u8 {
         let newest = self.slot(worker, self.workers[worker].head - 1);
-        (self.meta[newest].stack_depth + 1).min(self.config.window.past_obs as u8)
+        self.meta[newest]
+            .stack_depth
+            .saturating_add(1)
+            .min(self.config.window.past_obs as u8)
     }
 
     /// Takes the slot of the worker's next step and retires everything that needed its old

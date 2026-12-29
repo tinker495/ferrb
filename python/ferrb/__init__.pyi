@@ -78,7 +78,9 @@ class ReplayBuffer:
                 ``(H, W, C * n_frames)`` and rebuild the stacks in ``sample``. The stacks must hold
                 the oldest frame first and start by repeating the reset frame, as Gymnasium's do.
             storage_mode: ``"linked_ring"`` stores each observation once. ``"explicit_next"`` stores
-                ``nxtobs_t`` as well, for data whose steps do not follow each other.
+                ``nxtobs_t`` as well, for data whose steps do not follow each other. In both modes,
+                compressed stacks must follow the same continuity and reset rules. Each
+                ``nxtobs_t`` must shift the current stack by one frame.
             reuse_pool: Write new batches over the arrays of earlier ones that nobody refers to any
                 more.
             pool_memory: Where batches live. Both kinds start on a 64-byte boundary, which lets JAX
@@ -162,6 +164,32 @@ class ReplayBuffer:
         remaining entries repeat the last step and the observation it led to.
         """
 
+    def series_spec(
+        self, *, sequence_length: int | None = None
+    ) -> dict[str, tuple[int, int | None]]:
+        """Return (window, next_offset) per key without drawing a batch.
+
+        The window is one whole observation or F individual frames. The successor starts at
+        entry 1 for linked one-step transitions and at window otherwise. For sequences the
+        second value is None and each step advances the window by one.
+        """
+
+    def sample_series(
+        self,
+        batch_size: int,
+        beta: float = 0.4,
+        *,
+        sequence_length: int | None = None,
+        uniform: bool = False,
+    ) -> dict[str, Any]:
+        """Draw the same transitions or sequences with observations in ``obs_series``.
+
+        Each array has shape (B, window + next_offset, *entry) for transitions, or
+        (B, window + K, *entry) for K steps. Compressed images store single (H, W, C)
+        frames. Clamp sequence window starts to the number of filled steps per row to
+        repeat the final observation. Other fields match `sample` or `sample_sequences`.
+        """
+
     def update_priorities(self, indexes: ArrayLike, priorities: ArrayLike) -> None:
         """Set the priorities of sampled transitions.
 
@@ -204,9 +232,33 @@ class ReplayBuffer:
                 device, as `update_priorities` needs them.
         """
 
+    @overload
+    def prefetch_series(
+        self,
+        batch_size: int,
+        *,
+        sequence_length: int | None = None,
+        beta: float = 0.4,
+        uniform: bool = False,
+        depth: int = 2,
+        transform: None = None,
+    ) -> Prefetcher[dict[str, Any]]: ...
+    @overload
+    def prefetch_series(
+        self,
+        batch_size: int,
+        *,
+        sequence_length: int | None = None,
+        beta: float = 0.4,
+        uniform: bool = False,
+        depth: int = 2,
+        transform: Callable[[dict[str, Any]], _T],
+    ) -> Prefetcher[_T]:
+        """Prefetch `sample_series` batches with the queue and transform behavior of `prefetch`."""
+
 @final
 class Prefetcher(Generic[_T_co]):
-    """An endless iterator over batches drawn ahead, made by `ReplayBuffer.prefetch`.
+    """An endless iterator created by `ReplayBuffer.prefetch` or `ReplayBuffer.prefetch_series`.
 
     Use it in a ``with`` statement or `close` it, which ends its thread. If drawing a batch or its
     ``transform`` fails, the exception is raised after the batches before it, and the iterator ends.
